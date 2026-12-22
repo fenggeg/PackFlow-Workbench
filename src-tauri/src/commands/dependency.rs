@@ -65,8 +65,12 @@ pub async fn detect_dependency_conflicts(
 }
 
 #[tauri::command]
-pub fn cancel_dependency_scan(app: AppHandle) -> AppResult<bool> {
-    let cancelled = dependency_conflict_service::cancel_dependency_scan();
+pub async fn cancel_dependency_scan(app: AppHandle) -> AppResult<bool> {
+    // 取消逻辑可能执行 taskkill（阻塞子进程），放到后台线程避免卡主线程
+    let cancelled: bool = blocking::run(move || {
+        Ok(dependency_conflict_service::cancel_dependency_scan())
+    })
+    .await?;
     app_logger::log_info(
         &app,
         "dependency.conflicts.cancel",

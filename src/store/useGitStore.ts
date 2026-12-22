@@ -36,6 +36,12 @@ interface GitState {
 const projectRootOf = (rootPath?: string) =>
   rootPath ?? useAppStore.getState().project?.rootPath
 
+const isCurrentProject = (targetPath: string) => projectRootOf() === targetPath
+
+// 请求序号：项目切换或同项目并发刷新时丢弃过期响应，避免旧项目结果覆盖新项目
+let statusRequestSeq = 0
+let commitsRequestSeq = 0
+
 export const useGitStore = create<GitState>((set, get) => ({
   gitCommits: [],
   gitChecking: false,
@@ -49,12 +55,15 @@ export const useGitStore = create<GitState>((set, get) => ({
       return
     }
 
+    const requestId = ++statusRequestSeq
     set({ gitChecking: true, gitError: undefined })
     try {
       const gitStatus = await api.checkGitStatus(targetPath)
+      if (requestId !== statusRequestSeq || !isCurrentProject(targetPath)) return
       set({ gitStatus, gitError: undefined })
       void get().loadGitCommits(targetPath)
     } catch (error) {
+      if (requestId !== statusRequestSeq || !isCurrentProject(targetPath)) return
       set({
         gitStatus: {
           isGitRepo: true,
@@ -69,7 +78,9 @@ export const useGitStore = create<GitState>((set, get) => ({
         gitError: getErrorMessage(error),
       })
     } finally {
-      set({ gitChecking: false })
+      if (requestId === statusRequestSeq) {
+        set({ gitChecking: false })
+      }
     }
   },
 
@@ -80,14 +91,19 @@ export const useGitStore = create<GitState>((set, get) => ({
       return
     }
 
+    const requestId = ++commitsRequestSeq
     set({ gitCommitsLoading: true })
     try {
       const gitCommits = await api.listGitCommits(targetPath, 30)
+      if (requestId !== commitsRequestSeq || !isCurrentProject(targetPath)) return
       set({ gitCommits })
     } catch {
+      if (requestId !== commitsRequestSeq || !isCurrentProject(targetPath)) return
       set({ gitCommits: [] })
     } finally {
-      set({ gitCommitsLoading: false })
+      if (requestId === commitsRequestSeq) {
+        set({ gitCommitsLoading: false })
+      }
     }
   },
 
@@ -97,15 +113,20 @@ export const useGitStore = create<GitState>((set, get) => ({
       return
     }
 
+    const requestId = ++statusRequestSeq
     set({ gitChecking: true, gitError: undefined })
     try {
       const gitStatus = await api.fetchGitUpdates(targetPath)
+      if (requestId !== statusRequestSeq || !isCurrentProject(targetPath)) return
       set({ gitStatus, gitError: undefined })
       await get().loadGitCommits(targetPath)
     } catch (error) {
+      if (requestId !== statusRequestSeq || !isCurrentProject(targetPath)) return
       set({ gitError: getErrorMessage(error) })
     } finally {
-      set({ gitChecking: false })
+      if (requestId === statusRequestSeq) {
+        set({ gitChecking: false })
+      }
     }
   },
 
@@ -124,10 +145,14 @@ export const useGitStore = create<GitState>((set, get) => ({
     set({ gitPulling: true, gitError: undefined, gitWarning: undefined })
     try {
       const result = await api.pullGitUpdates(targetPath)
+      // 拉取期间切换了项目：不要把旧项目的状态写进新项目
+      if (!isCurrentProject(targetPath)) return
       set({ gitStatus: result.status, gitError: undefined, gitWarning: result.warning ?? undefined })
       await get().loadGitCommits(targetPath)
+      if (!isCurrentProject(targetPath)) return
       // 只刷新模块结构，保留构建日志、产物与已选模块
       await useAppStore.getState().reloadProjectModules(targetPath)
+      if (!isCurrentProject(targetPath)) return
       // 远端更新可能已经生效，只是本地改动的恢复需要用户介入：用警告而不是失败提示
       if (result.warning) {
         notifyWarning('已拉取远端更新，但需要手工处理', result.warning)
@@ -135,8 +160,10 @@ export const useGitStore = create<GitState>((set, get) => ({
         notifySuccess('已拉取远端更新')
       }
     } catch (error) {
+      if (!isCurrentProject(targetPath)) return
       const gitError = getErrorMessage(error)
       await get().checkGitStatus(targetPath)
+      if (!isCurrentProject(targetPath)) return
       set({ gitError })
       notifyError('拉取失败', gitError)
     } finally {
@@ -153,14 +180,19 @@ export const useGitStore = create<GitState>((set, get) => ({
     set({ gitSwitching: true, gitError: undefined })
     try {
       const result = await api.switchGitBranch(targetPath, branchName)
+      if (!isCurrentProject(targetPath)) return
       set({ gitStatus: result.status, gitError: undefined })
       await get().loadGitCommits(targetPath)
+      if (!isCurrentProject(targetPath)) return
       // 只刷新模块结构，保留构建日志、产物与已选模块
       await useAppStore.getState().reloadProjectModules(targetPath)
+      if (!isCurrentProject(targetPath)) return
       notifySuccess(`已切换到分支 ${branchName}`)
     } catch (error) {
+      if (!isCurrentProject(targetPath)) return
       const gitError = getErrorMessage(error)
       await get().checkGitStatus(targetPath)
+      if (!isCurrentProject(targetPath)) return
       set({ gitError })
       notifyError('切换分支失败', gitError)
     } finally {
@@ -173,11 +205,16 @@ export const useGitStore = create<GitState>((set, get) => ({
   },
 
   resetForProject: () => {
+    // 递增序号让切换前发起的请求在返回时被丢弃
+    statusRequestSeq += 1
+    commitsRequestSeq += 1
     set({
       gitStatus: undefined,
       gitCommits: [],
       gitError: undefined,
       gitWarning: undefined,
+      gitChecking: false,
+      gitCommitsLoading: false,
     })
   },
 }))

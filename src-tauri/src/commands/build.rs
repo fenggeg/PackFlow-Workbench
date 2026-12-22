@@ -262,27 +262,31 @@ pub async fn preflight_build(
 }
 
 #[tauri::command]
-pub fn build_command_preview(app: AppHandle, payload: BuildCommandPayload) -> AppResult<String> {
-    let project_root = payload.options.project_root.clone();
-    let module_path = payload.options.selected_module_path.clone();
-    let goals = payload.options.goals.join(" ");
-    let command = command_builder::build_command_preview(payload);
-    app_logger::log_info(
-        &app,
-        "build.preview",
-        format!(
-            "project_root={}, module_path={}, goals={}, command={}",
-            project_root,
-            if module_path.is_empty() {
-                "<all>"
-            } else {
-                module_path.as_str()
-            },
-            goals,
-            command
-        ),
-    );
-    Ok(command)
+pub async fn build_command_preview(app: AppHandle, payload: BuildCommandPayload) -> AppResult<String> {
+    // 预览命令同时会写应用日志（文件 IO），放后台线程避免卡主线程
+    blocking::run(move || {
+        let project_root = payload.options.project_root.clone();
+        let module_path = payload.options.selected_module_path.clone();
+        let goals = payload.options.goals.join(" ");
+        let command = command_builder::build_command_preview(payload);
+        app_logger::log_info(
+            &app,
+            "build.preview",
+            format!(
+                "project_root={}, module_path={}, goals={}, command={}",
+                project_root,
+                if module_path.is_empty() {
+                    "<all>"
+                } else {
+                    module_path.as_str()
+                },
+                goals,
+                command
+            ),
+        );
+        Ok(command)
+    })
+    .await
 }
 
 #[tauri::command]

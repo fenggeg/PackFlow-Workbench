@@ -2,6 +2,7 @@ import {Globe} from 'lucide-react'
 import {Button} from '@/components/ui/button'
 import {Tooltip, TooltipContent, TooltipTrigger} from '@/components/ui/tooltip'
 import {api} from '@/services/tauri-api'
+import {describeError, notifyError} from '@/store/useFeedbackStore'
 
 const GITHUB_URL = 'https://github.com/fenggeg/PackFlow-Workbench/releases'
 const WEBSITE_URL = 'https://packflow.gyfwork.cc.cd/'
@@ -20,6 +21,14 @@ function GithubIcon() {
 }
 
 export function ExternalLinks() {
+  const openLink = async (url: string, label: string) => {
+    try {
+      await api.openExternalUrl(url)
+    } catch (error) {
+      notifyError(`${label}打开失败`, describeError(error))
+    }
+  }
+
   return (
     <div className="flex min-w-0 items-center gap-1">
       <Tooltip>
@@ -28,7 +37,7 @@ export function ExternalLinks() {
             variant="ghost"
             size="iconSm"
             aria-label="GitHub 发布页"
-            onClick={() => void api.openExternalUrl(GITHUB_URL)}
+            onClick={() => void openLink(GITHUB_URL, 'GitHub 发布页')}
           >
             <GithubIcon />
           </Button>
@@ -41,7 +50,7 @@ export function ExternalLinks() {
             variant="ghost"
             size="iconSm"
             aria-label="官网"
-            onClick={() => void api.openExternalUrl(WEBSITE_URL)}
+            onClick={() => void openLink(WEBSITE_URL, '官网')}
           >
             <Globe />
           </Button>

@@ -3,6 +3,7 @@ name: Build Windows x64 Setup
 on:
   push:
     branches:
+      - master
       - main
     tags:
       - "v*"
@@ -110,8 +111,22 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
       - name: Install Dependencies
         run: npm ci
+
+      - name: Lint Frontend
+        run: npm run lint
+
+      - name: Test Frontend
+        run: npm run test
+
+      - name: Test Rust
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
 
       - name: Build Tauri App (NSIS x64 Setup Only)
         uses: tauri-apps/tauri-action@v0

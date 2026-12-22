@@ -65,7 +65,7 @@
 | 测试 | Vitest 4 |
 | 后端 | Rust（edition 2021，最低 1.77.2） |
 | 数据库 | SQLite（rusqlite bundled，WAL 模式） |
-| 桌面能力 | windows-sys（Job Object 进程树管理、剪贴板、DPAPI） |
+| 桌面能力 | windows-sys（Job Object 进程树管理、剪贴板） |
 | 更新 | tauri-plugin-updater + GitHub Releases |
 
 ## 快速开始
@@ -91,7 +91,7 @@ cd src-tauri && cargo check # Rust 类型/编译检查
 
 前端改动建议按 `npm run lint` → `npm run build` → `npm run test` 的顺序验证；Rust 改动在 `src-tauri/` 下执行 `cargo check`。
 
-单元测试覆盖 `useAppStore` 选择逻辑与命令锁定、构建进度解析（含 Reactor 清单统计）、失败诊断规则打分、构建统计（耗时基线与产物差异）、归档目录树构建、`boundedBuffer`、`buildOptions` 归一化与日志文本处理，共 11 个 `*.test.ts` 文件。
+单元测试覆盖 `useAppStore` 选择/命令锁定/项目切换竞态/启动快照/历史重载、构建队列调度与并发、环境项目上下文、构建进度解析（含 Reactor 清单统计）、失败诊断规则打分、构建统计（耗时基线与产物差异）、归档目录树与条目可编辑性、`boundedBuffer`、`buildOptions` 归一化、剪贴板与日志文本处理，共 19 个 `*.test.ts` 文件；Rust 侧覆盖 POM 属性解析、依赖冲突解析与模块映射、依赖图内部模块解析、JAR 条目/备份校验、产物路径边界与命令引号等。
 
 ## 构建安装包
 
@@ -117,7 +117,7 @@ src/
     InspectorDrawer         检查器抽屉：日志 / 诊断 / 详情
     BottomActionBar         底栏：状态、目标模块、命令区、构建 / 停止
     ThemeToggle、TitleBarControls
-  pages/                    Dashboard、Build、Artifact、History
+  pages/                    Dashboard、Build、Artifact、History、Settings
   components/
     BuildProgress/          进度面板、底栏细进度条、进度语义
     BuildOptions/           打包参数
@@ -178,7 +178,7 @@ src-tauri/src/
     process_runner          构建进程管理（Job Object 进程树、并发控制）
     dependency_graph        模块依赖图分析
     dependency_conflict     依赖冲突检测
-    app_logger、blocking    日志与阻塞任务调度
+    app_logger、blocking、job_object  日志、阻塞任务调度与 Job 对象进程树封装
   repositories/             SQLite 数据访问（storage、history_repo、settings_repo、template_repo）
   models/                   serde 数据模型（8 个模块）
   error.rs                  AppResult<T> = Result<T, String>
@@ -207,7 +207,8 @@ src-tauri/src/
 
 GitHub Actions（`.github/workflows/tauri-build.yml`）：
 
-- 触发条件：推送到 `main`、推送 `v*` 标签，或手动 `workflow_dispatch`
+- 触发条件：推送到 `master`（兼容 `main`）、推送 `v*` 标签，或手动 `workflow_dispatch`
+- 构建前校验：`npm run lint`、`npm run test`、`cargo test --lib`
 - 运行环境 `windows-latest`，产出 NSIS x64 安装包（`PackFlow Workbench_x64-setup.exe`）
 - 从 `CHANGELOG.md` 抽取对应版本小节作为 Release 说明；`v*` 标签缺少对应小节会直接失败
 - 非标签推送会发布到 `windows-auto-build` 的 draft / prerelease

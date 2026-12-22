@@ -1,9 +1,19 @@
 use crate::error::{to_user_error, AppResult};
-use chrono::Local;
+use chrono::{Local, NaiveDate};
+use once_cell::sync::Lazy;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 use tauri::{AppHandle, Manager};
+
+/// 构建日志保留数量：与历史记录上限（100 条）对齐并留出余量，避免无限增长占满磁盘
+const MAX_BUILD_LOGS: usize = 200;
+/// 应用日志保留天数
+const APP_LOG_RETENTION_DAYS: i64 = 30;
+
+static LAST_PRUNE_DATE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
 
 pub fn log_info(app: &AppHandle, action: &str, message: impl AsRef<str>) {
     append_app_line(app, "INFO", action, message.as_ref());
@@ -25,7 +35,60 @@ pub fn logs_dir(app: &AppHandle) -> AppResult<PathBuf> {
         .join("logs");
     fs::create_dir_all(&dir)
         .map_err(|error| to_user_error(format!("无法创建日志目录：{}", error)))?;
+    prune_logs_once(&dir);
     Ok(dir)
+}
+
+/// 每天最多扫描一次日志目录并清理过期日志，避免每次写日志都遍历目录。
+fn prune_logs_once(dir: &Path) {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    {
+        let mut last = LAST_PRUNE_DATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if last.as_deref() == Some(today.as_str()) {
+            return;
+        }
+        *last = Some(today.clone());
+    }
+    prune_logs(dir, &today);
+}
+
+fn prune_logs(dir: &Path, today: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let today_date = NaiveDate::parse_from_str(today, "%Y-%m-%d").ok();
+    let mut build_logs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if name.starts_with("build-") && name.ends_with(".log") {
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            build_logs.push((modified, path));
+        } else if let Some(date_part) = name
+            .strip_prefix("app-")
+            .and_then(|rest| rest.strip_suffix(".log"))
+        {
+            let expired = match (NaiveDate::parse_from_str(date_part, "%Y-%m-%d").ok(), today_date) {
+                (Some(log_date), Some(current)) => {
+                    (current - log_date).num_days() > APP_LOG_RETENTION_DAYS
+                }
+                _ => false,
+            };
+            if expired {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    // 只保留最近 MAX_BUILD_LOGS 个构建日志
+    build_logs.sort_by(|left, right| right.0.cmp(&left.0));
+    for (_, path) in build_logs.into_iter().skip(MAX_BUILD_LOGS) {
+        let _ = fs::remove_file(&path);
+    }
 }
 
 pub fn build_log_path(app: &AppHandle, build_id: &str) -> AppResult<PathBuf> {
@@ -52,8 +115,10 @@ fn append_app_line(app: &AppHandle, level: &str, action: &str, message: &str) {
 
 fn append_line(path: &Path, line: &str) -> AppResult<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| to_user_error(format!("无法创建日志目录：{}", error)))?;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)
+                .map_err(|error| to_user_error(format!("无法创建日志目录：{}", error)))?;
+        }
     }
     let mut file = OpenOptions::new()
         .create(true)

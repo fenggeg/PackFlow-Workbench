@@ -16,13 +16,13 @@ description: >
 
 发版 CI 定义在 `.github/workflows/tauri-build.yml`，触发条件：
 
-- **`push` 到 `main` 分支** → 自动构建，但产物为**草稿/预发布**（tag 名 `windows-auto-build`），不是正式发版。
+- **`push` 到 `master` / `main` 分支** → 自动构建，但产物为**草稿/预发布**（tag 名 `windows-auto-build`），不是正式发版。
 - **`push` `v*` 标签** → **正式发版**：发布正式 GitHub Release，读取 `CHANGELOG.md` 对应版本小节作为 release notes，并更新 `latest.json` 供应用内 updater 使用。
 - `workflow_dispatch` → 手动触发。
 
 **关键约束：**
 
-1. **正式发版只靠推送 `v*` tag 触发**。本仓库默认分支是 `master`，而 CI 监听的分支 push 是 `main`，因此 push 到 `master` 不会触发正式发版 CI；只有推 `v*` tag 才会。
+1. **正式发版只靠推送 `v*` tag 触发**。push 到 `master` / `main` 只会构建草稿/预发布（tag 名 `windows-auto-build`），不会产生正式 Release；只有推 `v*` tag 才会。
 2. **CHANGELOG.md 必须有对应版本小节**，否则 CI 构建失败（`tauri-build.yml` 中 `Write-Error "Missing CHANGELOG.md section for version ..."`）。小节标题格式：`## [版本号] - YYYY-MM-DD`。
 3. **版本号必须同步** `package.json` 的 `version`、`src-tauri/tauri.conf.json` 的 `version`、`src-tauri/Cargo.toml` 的 `version` 以及 `src-tauri/Cargo.lock` 中 `name = "app"` 包的 `version`，且与 tag 一致（tag 为 `v` + 版本号）。
 4. CI 需要 secrets：`TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（用于 updater 签名）。

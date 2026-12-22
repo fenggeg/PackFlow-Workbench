@@ -45,22 +45,18 @@ export function FavoriteGroupsCard() {
     if (!editing || !editingName.trim()) return
     setEditingLoading(true)
     try {
-      await updateTemplate({...editing, name: editingName.trim()})
-      setEditing(undefined)
-      setEditingName('')
-    } catch (error) {
-      notifyError('保存失败', describeError(error))
+      const saved = await updateTemplate({...editing, name: editingName.trim()})
+      if (saved) {
+        setEditing(undefined)
+        setEditingName('')
+      }
     } finally {
       setEditingLoading(false)
     }
   }
 
   const togglePin = async (template: BuildTemplate) => {
-    try {
-      await updateTemplate({...template, pinned: !template.pinned})
-    } catch (error) {
-      notifyError('操作失败', describeError(error))
-    }
+    await updateTemplate({...template, pinned: !template.pinned})
   }
 
   /** 导出全部模板为 JSON，便于备份或在另一台机器上恢复 */
@@ -79,9 +75,9 @@ export function FavoriteGroupsCard() {
    * 沿用原 id 会直接覆盖同名模板，导入这种批量操作应该只新增。
    */
   const importTemplates = async () => {
-    const file = await selectLocalFile('选择模板 JSON 文件')
-    if (!file) return
     try {
+      const file = await selectLocalFile('选择模板 JSON 文件')
+      if (!file) return
       const text = await api.readTextFile(file)
       const parsed: unknown = JSON.parse(text)
       const list = Array.isArray(parsed) ? parsed : [parsed]
@@ -307,7 +303,8 @@ export function FavoriteGroupsCard() {
               variant="destructive"
               onClick={() => {
                 if (deleteTarget) {
-                  void deleteTemplate(deleteTarget.id).then(() => notifySuccess('已删除构建模板'))
+                  // 成功/失败通知由 store 统一负责，调用方不再叠加成功提示
+                  void deleteTemplate(deleteTarget.id)
                 }
                 setDeleteTarget(null)
               }}

@@ -21,6 +21,7 @@ import {api} from '@/services/tauri-api'
 import {useAppStore} from '@/store/useAppStore'
 import {describeError, notifyError, notifySuccess} from '@/store/useFeedbackStore'
 import type {BuildArtifact} from '@/types/domain'
+import {copyText} from '@/utils/clipboard'
 
 const formatSize = (size: number) => {
   if (size >= 1024 * 1024) {
@@ -47,7 +48,9 @@ const artifactIcon = (extension: string) =>
 const artifactTime = (artifact: BuildArtifact) =>
   artifact.modifiedAt ? new Date(artifact.modifiedAt).getTime() : 0
 
-const dedupeArtifacts = (artifacts: BuildArtifact[]) => {
+type OwnedArtifact = BuildArtifact & { projectRoot?: string }
+
+const dedupeArtifacts = (artifacts: OwnedArtifact[]): OwnedArtifact[] => {
   const seen = new Set<string>()
   return artifacts
     .filter((artifact) => {
@@ -112,16 +115,26 @@ function DeleteArtifactDialog({
 export function ArtifactPage() {
   const artifacts = useAppStore((state) => state.artifacts)
   const history = useAppStore((state) => state.history)
+  const projectRoot = useAppStore((state) => state.project?.rootPath)
   const removeArtifact = useAppStore((state) => state.removeArtifact)
-  const [deleteTarget, setDeleteTarget] = useState<BuildArtifact | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<OwnedArtifact | null>(null)
   const [inspectTarget, setInspectTarget] = useState<BuildArtifact | null>(null)
   const [keyword, setKeyword] = useState('')
   const [page, setPage] = useState(0)
   const pageSize = 20
 
   const allArtifacts = useMemo(
-    () => dedupeArtifacts([...artifacts, ...history.flatMap((record) => record.artifacts ?? [])]),
-    [artifacts, history],
+    () =>
+      dedupeArtifacts([
+        ...artifacts.map((artifact) => ({...artifact, projectRoot})),
+        ...history.flatMap((record) =>
+          (record.artifacts ?? []).map((artifact) => ({
+            ...artifact,
+            projectRoot: record.projectRoot,
+          })),
+        ),
+      ]),
+    [artifacts, history, projectRoot],
   )
 
   const visibleArtifacts = useMemo(() => {
@@ -144,7 +157,7 @@ export function ArtifactPage() {
 
   const copyPath = async (artifact: BuildArtifact) => {
     try {
-      await navigator.clipboard?.writeText(artifact.path)
+      await copyText(artifact.path)
       notifySuccess('已复制路径')
     } catch (error) {
       notifyError('复制路径失败', describeError(error))
@@ -159,10 +172,13 @@ export function ArtifactPage() {
     }
   }
 
-  const deleteArtifact = async (artifact: BuildArtifact, recordOnly: boolean) => {
+  const deleteArtifact = async (artifact: OwnedArtifact, recordOnly: boolean) => {
     try {
-      await removeArtifact(artifact.path, recordOnly)
-      notifySuccess(recordOnly ? `已移除 ${artifact.fileName} 的记录` : `已清理 ${artifact.fileName}`)
+      // 按产物所属项目传递根目录：合并展示的历史产物也能正确通过后端边界校验
+      const deleted = await removeArtifact(artifact.path, recordOnly, artifact.projectRoot)
+      if (deleted) {
+        notifySuccess(recordOnly ? `已移除 ${artifact.fileName} 的记录` : `已清理 ${artifact.fileName}`)
+      }
     } catch (error) {
       notifyError('删除产物失败', describeError(error))
     }

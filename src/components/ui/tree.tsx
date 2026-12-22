@@ -9,6 +9,8 @@ export interface TreeNodeData {
   children?: TreeNodeData[]
   /** optional right-aligned secondary label (e.g. version) */
   meta?: string
+  /** 额外的搜索文本（如完整 artifactId），搜索时与 title/meta 一并匹配 */
+  searchText?: string
 }
 
 interface TreeProps {
@@ -43,6 +45,7 @@ function TreeRow({
   selected,
   onSelect,
   hasChildren,
+  tabbable,
 }: {
   node: TreeNodeData
   depth: number
@@ -53,6 +56,8 @@ function TreeRow({
   selected: boolean
   onSelect: () => void
   hasChildren: boolean
+  /** 整棵树只保留一个可 Tab 聚焦的行（roving tabindex），无选中项时落在第一行 */
+  tabbable: boolean
 }) {
   return (
     <div
@@ -61,14 +66,15 @@ function TreeRow({
         selected ? 'bg-[var(--accent)]' : 'hover:bg-[var(--accent)]/60',
       )}
       style={{paddingLeft: depth * 16 + 4}}
-      tabIndex={selected ? 0 : -1}
+      tabIndex={tabbable ? 0 : -1}
+      data-tree-key={node.key}
       onClick={() => {
         // 点击整行即切换是否加入构建，同时更新依赖洞察焦点
         onToggleCheck()
         onSelect()
       }}
       onKeyDown={(event) => {
-        // 行内键盘操作：Enter 切换勾选，左右方向键展开/收起
+        // 行内键盘操作：Enter/Space 切换勾选，左右方向键展开/收起
         if (event.key === 'Enter' || event.key === ' ') {
           event.preventDefault()
           onToggleCheck()
@@ -145,8 +151,10 @@ export function Tree({
     const q = search.trim().toLowerCase()
     const filterNode = (n: TreeNodeData): TreeNodeData | null => {
       const titleHit = n.title.toLowerCase().includes(q)
+      const metaHit = n.meta?.toLowerCase().includes(q) ?? false
+      const searchTextHit = n.searchText?.toLowerCase().includes(q) ?? false
       const filteredChildren = n.children?.map(filterNode).filter(Boolean) as TreeNodeData[] | undefined
-      if (titleHit || filteredChildren?.length) {
+      if (titleHit || metaHit || searchTextHit || filteredChildren?.length) {
         return {...n, children: filteredChildren?.length ? filteredChildren : n.children}
       }
       return null
@@ -233,6 +241,42 @@ export function Tree({
     return checkedCount > 0 && checkedCount < descendants.length
   }
 
+  // 当前展开后可见的节点 key（用于 roving tabindex 与上下方向键导航）
+  const visibleKeys = useMemo(() => {
+    const keys: string[] = []
+    const walk = (list: TreeNodeData[]) => {
+      for (const node of list) {
+        keys.push(node.key)
+        if (node.children?.length && activeExpanded.has(node.key)) {
+          walk(node.children)
+        }
+      }
+    }
+    walk(filtered)
+    return keys
+  }, [activeExpanded, filtered])
+  const rovingKey = selectedKey && visibleKeys.includes(selectedKey)
+    ? selectedKey
+    : visibleKeys[0]
+
+  const handleTreeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    const items = Array.from(
+      event.currentTarget.querySelectorAll<HTMLElement>('[role="treeitem"]'),
+    )
+    const currentIndex = items.findIndex((item) => item === document.activeElement)
+    if (currentIndex === -1) return
+    event.preventDefault()
+    const nextIndex = event.key === 'ArrowDown'
+      ? Math.min(items.length - 1, currentIndex + 1)
+      : Math.max(0, currentIndex - 1)
+    const next = items[nextIndex]
+    if (!next) return
+    next.focus()
+    const nextKey = next.dataset.treeKey
+    if (nextKey) onSelect?.(nextKey)
+  }
+
   const renderNodes = (list: TreeNodeData[], depth: number): React.ReactNode =>
     list.map((node) => {
       const hasChildren = Boolean(node.children?.length)
@@ -249,6 +293,7 @@ export function Tree({
             selected={selectedKey === node.key}
             onSelect={() => onSelect?.(node.key)}
             hasChildren={hasChildren}
+            tabbable={node.key === rovingKey}
           />
           {hasChildren && expanded ? renderNodes(node.children!, depth + 1) : null}
         </div>
@@ -256,7 +301,12 @@ export function Tree({
     })
 
   return (
-    <div role="tree" className={cn('flex flex-col gap-0.5', className)}>
+    <div
+      role="tree"
+      aria-label="模块树"
+      className={cn('flex flex-col gap-0.5', className)}
+      onKeyDown={handleTreeKeyDown}
+    >
       {renderNodes(filtered, 0)}
     </div>
   )

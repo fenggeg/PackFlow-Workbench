@@ -51,6 +51,21 @@ pub fn run() {
                 }
             });
 
+            // 兜底：前端初始化异常或未发送 app-ready 时，超时后自动关闭启动窗并显示主窗口，
+            // 避免应用永远停在 splash。splash 已正常关闭时不做任何事（避免抢焦点）。
+            let fallback_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(12));
+                let Some(splash) = fallback_handle.get_webview_window("splash") else {
+                    return;
+                };
+                let _ = splash.close();
+                if let Some(main) = fallback_handle.get_webview_window("main") {
+                    let _ = main.show();
+                    let _ = main.set_focus();
+                }
+            });
+
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
@@ -90,8 +105,6 @@ pub fn run() {
             commands::environment::save_environment_settings,
             commands::environment::save_last_project_path,
             commands::environment::remove_saved_project_path,
-            commands::environment::bind_project_profile,
-            commands::environment::unbind_project_profile,
             commands::environment::scan_system_jdks,
             commands::environment::add_jdk_to_registry,
             commands::environment::remove_jdk_from_registry,
@@ -110,7 +123,6 @@ pub fn run() {
             commands::filesystem::open_path_in_explorer,
             commands::filesystem::scan_build_artifacts,
             commands::filesystem::delete_build_artifact,
-            commands::filesystem::check_files_exist,
             commands::jar::inspect_jar,
             commands::jar::read_jar_entry,
             commands::jar::update_jar_entries,

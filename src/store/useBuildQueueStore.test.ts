@@ -44,6 +44,7 @@ const makeStartBuildRunning = () =>
     session.beginStart()
     session.markLaunched(Date.now())
     session.markRunning(`build-${Math.random().toString(36).slice(2)}`, 'token')
+    return true
   })
 
 describe('useBuildQueueStore', () => {
@@ -53,7 +54,7 @@ describe('useBuildQueueStore', () => {
       project: projectOf('D:\\proj\\a'),
       parseProjectPath: vi.fn(async () => {}),
       setSelectedModules: vi.fn(),
-      startBuild: makeStartBuildRunning() as unknown as () => Promise<void>,
+      startBuild: makeStartBuildRunning() as unknown as () => Promise<boolean>,
     })
   })
 
@@ -118,11 +119,12 @@ describe('useBuildQueueStore', () => {
       session.markLaunched(Date.now())
       if (calls === 1) {
         session.failStart()
-      } else {
-        session.markRunning('build-2', 'token-2')
+        return false
       }
+      session.markRunning('build-2', 'token-2')
+      return true
     })
-    useAppStore.setState({startBuild: startBuild as unknown as () => Promise<void>})
+    useAppStore.setState({startBuild: startBuild as unknown as () => Promise<boolean>})
 
     await useBuildQueueStore.getState().runNext()
     await waitFor(() => {
@@ -171,6 +173,82 @@ describe('useBuildQueueStore', () => {
     expect(startBuild).toHaveBeenCalledTimes(2)
     const statuses = useBuildQueueStore.getState().items.map((item) => item.status)
     expect(statuses).toEqual(['success', 'running'])
+  })
+
+  it('启动项在 startBuild 返回前就结束时按最终状态结算并继续下一项', async () => {
+    injectItems([makeItem('D:\\proj\\a'), makeItem('D:\\proj\\a')])
+    let calls = 0
+    const startBuild = vi.fn(async () => {
+      calls += 1
+      const session = useBuildSessionStore.getState()
+      session.beginStart()
+      session.markLaunched(Date.now())
+      if (calls === 1) {
+        session.markRunning('build-fast', 'token-fast')
+        // 构建极快结束：build-finished 早于 startBuild 返回
+        session.beginFinalize()
+        session.finish('SUCCESS', 500)
+        return true
+      }
+      session.markRunning('build-2', 'token-2')
+      return true
+    })
+    useAppStore.setState({startBuild: startBuild as unknown as () => Promise<boolean>})
+
+    await useBuildQueueStore.getState().runNext()
+    await waitFor(
+      () =>
+        useBuildQueueStore.getState().items.filter((item) => item.status === 'running')
+          .length === 1,
+    )
+
+    expect(calls).toBe(2)
+    expect(useBuildQueueStore.getState().items.map((item) => item.status)).toEqual([
+      'success',
+      'running',
+    ])
+  })
+
+  it('失败后调度下一项时不会提前释放调度锁导致并发启动', async () => {
+    injectItems([makeItem('D:\\proj\\a'), makeItem('D:\\proj\\a')])
+    let calls = 0
+    let active = 0
+    let maxActive = 0
+    let notifySecondStarted!: () => void
+    let releaseSecond!: () => void
+    const secondStarted = new Promise<void>((resolve) => {
+      notifySecondStarted = resolve
+    })
+    const startBuild = vi.fn(async () => {
+      calls += 1
+      active += 1
+      maxActive = Math.max(maxActive, active)
+      if (calls === 1) {
+        active -= 1
+        return false
+      }
+      notifySecondStarted()
+      await new Promise<void>((resolve) => {
+        releaseSecond = resolve
+      })
+      active -= 1
+      return false
+    })
+    useAppStore.setState({startBuild: startBuild as unknown as () => Promise<boolean>})
+
+    await useBuildQueueStore.getState().runNext()
+    await secondStarted
+    // 模拟第二项仍挂起期间收到另一次调度触发
+    void useBuildQueueStore.getState().runNext()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(calls).toBe(2)
+    expect(maxActive).toBe(1)
+
+    releaseSecond()
+    await waitFor(() =>
+      useBuildQueueStore.getState().items.every((item) => item.status === 'failed'),
+    )
+    expect(maxActive).toBe(1)
   })
 
   it('clearFinished 保留等待与运行中的项', () => {

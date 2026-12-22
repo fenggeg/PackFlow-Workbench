@@ -1,5 +1,6 @@
 use crate::error::{to_user_error, AppResult};
 use crate::models::dependency::{DependencyConflict, DependencyConflictResult, ModuleConflictResult};
+use crate::services::job_object::JobObject;
 use crate::services::process_utils::CREATE_NO_WINDOW;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -16,12 +17,37 @@ use tauri::{AppHandle, Emitter};
 /// 大项目或依赖未缓存时可能跑很久，没有上限会永久占用一个 blocking 线程。
 const SCAN_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// 单次扫描的取消句柄：取消位 + 进程 pid。
+/// 单次扫描的取消句柄：取消位 + 进程 pid + 进程树 Job 句柄。
 /// 之前是全局静态（取消位/pid 各一个），并发扫描会互相误伤；
 /// 现在每次扫描持有自己的句柄，取消命令只作用于当前注册的那一次。
 struct ScanHandle {
     cancelled: AtomicBool,
     pid: AtomicU32,
+    /// 归本次扫描所有的 Job 对象：取消/超时从这里整树终止，
+    /// 不依赖 taskkill 是否成功；ScanHandle 释放时关闭句柄兜底
+    job: Mutex<Option<JobObject>>,
+}
+
+impl ScanHandle {
+    /// 整树终止扫描进程：优先 Job Object，失败时退回 taskkill /PID /T /F。
+    fn terminate_tree(&self) -> bool {
+        let job_terminated = {
+            let job = match self.job.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            job.as_ref().is_some_and(|job| job.terminate(1).is_ok())
+        };
+        if job_terminated {
+            return true;
+        }
+        let pid = self.pid.load(Ordering::SeqCst);
+        if pid == 0 {
+            false
+        } else {
+            kill_pid(pid)
+        }
+    }
 }
 
 /// 当前活跃扫描（None 表示没有在扫描）。
@@ -64,7 +90,7 @@ pub fn cancel_dependency_scan() -> bool {
     if pid == 0 {
         return false;
     }
-    kill_pid(pid)
+    handle.terminate_tree()
 }
 
 fn kill_pid(pid: u32) -> bool {
@@ -74,6 +100,34 @@ fn kill_pid(pid: u32) -> bool {
         .output()
         .map(|output| output.status.success())
         .unwrap_or(false)
+}
+
+/// 带超时等待子进程退出。
+/// 取消/超时路径上不能无条件 `child.wait()`：一旦进程无法终止，
+/// 调用线程会永久阻塞在等待上。超时后先尝试直接 kill，再短暂等待，仍不退出则放弃等待。
+fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let grace_deadline = Instant::now() + Duration::from_millis(500);
+                    while Instant::now() < grace_deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) => return true,
+                            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                            Err(_) => return false,
+                        }
+                    }
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return false,
+        }
+    }
 }
 
 /// 进度事件 payload
@@ -108,6 +162,13 @@ pub fn detect_dependency_conflicts(
         return Err(to_user_error(format!("项目目录不存在: {}", work_dir.display())));
     }
 
+    // Maven 输出的模块分隔行只有 artifactId，这里先解析项目建立映射，
+    // 才能得到与模块树一致的 module_id（相对路径），并支持同名 artifactId 的多个模块
+    let module_candidates = crate::services::pom_parser::parse_maven_project(root_path)
+        .map(|project| collect_module_candidates(&project))
+        .unwrap_or_default();
+    let mut used_module_ids: HashSet<String> = HashSet::new();
+
     let mut cmd = Command::new("cmd");
     cmd.arg("/C")
         .arg(&exec)
@@ -121,14 +182,18 @@ pub fn detect_dependency_conflicts(
 
     let mut child = cmd.spawn().map_err(|e| to_user_error(format!("无法启动 dependency:tree: {}", e)))?;
     let scan_pid = child.id();
+    // 把 cmd.exe 及后续派生的 mvn/java 放入同一个 Job，取消/超时可整树回收
+    let job = JobObject::attach_child(&child);
     let handle = std::sync::Arc::new(ScanHandle {
         cancelled: AtomicBool::new(false),
         pid: AtomicU32::new(scan_pid),
+        job: Mutex::new(job),
     });
-    // 注册为当前活跃扫描；理论上同一时刻只有一次扫描，若前一次还挂着则标记取消
+    // 注册为当前活跃扫描；理论上同一时刻只有一次扫描，若前一次还挂着则标记取消并终止
     if let Ok(mut active) = ACTIVE_SCAN.lock() {
         if let Some(previous) = active.take() {
             previous.cancelled.store(true, Ordering::SeqCst);
+            previous.terminate_tree();
         }
         *active = Some(handle.clone());
     }
@@ -151,10 +216,7 @@ pub fn detect_dependency_conflicts(
                         && !current.cancelled.load(Ordering::SeqCst)
                     {
                         current.cancelled.store(true, Ordering::SeqCst);
-                        let pid = current.pid.load(Ordering::SeqCst);
-                        if pid != 0 {
-                            let _ = kill_pid(pid);
-                        }
+                        current.terminate_tree();
                     }
                 }
             });
@@ -178,7 +240,8 @@ pub fn detect_dependency_conflicts(
 
     // 流式逐行读取 stdout，按模块分段解析
     let reader = BufReader::new(stdout);
-    let mut module_sections: HashMap<String, Vec<String>> = HashMap::new();
+    let mut module_sections: Vec<(String, String, Vec<String>)> = Vec::new();
+    let mut section_index: HashMap<String, usize> = HashMap::new();
     let mut current_module_id = String::new();
     let mut scanned_count = 0usize;
     let mut last_progress_emit = Instant::now();
@@ -195,15 +258,26 @@ pub fn detect_dependency_conflicts(
 
         // 检测模块分隔行: [INFO] --- maven-dependency-plugin:... @ module-artifactId ---
         if let Some(module_name) = extract_module_from_separator(&line) {
-            if !current_module_id.is_empty() && !module_name.eq(&current_module_id) {
+            let resolved_module_id =
+                resolve_conflict_module_id(&module_name, &module_candidates, &mut used_module_ids);
+            if !current_module_id.is_empty() && !resolved_module_id.eq(&current_module_id) {
                 scanned_count += 1;
             }
-            current_module_id = module_name;
+            current_module_id = resolved_module_id;
+            if !section_index.contains_key(&current_module_id) {
+                let index = module_sections.len();
+                module_sections.push((
+                    current_module_id.clone(),
+                    module_name.clone(),
+                    Vec::new(),
+                ));
+                section_index.insert(current_module_id.clone(), index);
+            }
 
             // 节流：每 500ms 推送一次进度事件，避免高频 emit
             if last_progress_emit.elapsed() >= Duration::from_millis(500) {
                 let _ = app.emit("dependency-conflict-progress", ConflictScanProgress {
-                    current_module: current_module_id.clone(),
+                    current_module: module_name,
                     scanned_modules: scanned_count,
                     total_modules: total_modules_hint,
                 });
@@ -212,21 +286,25 @@ pub fn detect_dependency_conflicts(
         }
 
         if !current_module_id.is_empty() {
-            module_sections
-                .entry(current_module_id.clone())
-                .or_default()
-                .push(line);
+            if let Some(&index) = section_index.get(&current_module_id) {
+                module_sections[index].2.push(line);
+            }
         }
+    }
+
+    // 取消/超时优先于其他判定：此时结果不完整，必须明确报错而不是当成「无冲突」
+    if handle.cancelled.load(Ordering::SeqCst) {
+        // 再兜底终止一次进程树（防止取消命令/看门狗的 taskkill 失败后子进程继续阻塞），
+        // 并使用有界等待收尾：绝不无限期卡在 child.wait() 上占用 blocking 线程
+        handle.terminate_tree();
+        let _ = wait_with_timeout(&mut child, Duration::from_secs(5));
+        drop(guard);
+        return Err(to_user_error("已取消依赖冲突扫描，结果未生成。"));
     }
 
     let exit_status = child.wait().map_err(|e| to_user_error(format!("等待 dependency:tree 结束失败: {}", e)))?;
     let stderr_lines = stderr_handle.join().unwrap_or_default();
     drop(guard);
-
-    // 取消/超时优先于其他判定：此时结果不完整，必须明确报错而不是当成「无冲突」
-    if handle.cancelled.load(Ordering::SeqCst) {
-        return Err(to_user_error("已取消依赖冲突扫描，结果未生成。"));
-    }
 
     if !exit_status.success() && module_sections.is_empty() {
         if !stderr_lines.is_empty() {
@@ -254,28 +332,16 @@ pub fn detect_dependency_conflicts(
     let coord_re = Regex::new(COORD_PATTERN).unwrap();
     let mut module_results = Vec::new();
 
-    for (module_id, lines) in &module_sections {
+    for (module_id, artifact_id, lines) in &module_sections {
         let output = lines.join("\n");
         let deps = parse_dep_tree(&output, &coord_re);
         let conflicts = find_conflicts(&deps, module_id);
         if !conflicts.is_empty() {
-            // 用模块 artifactId 近似为 module_id（精确值需 pom 解析，此处用输出中的名称）
             module_results.push(ModuleConflictResult {
                 module_id: module_id.clone(),
-                artifact_id: module_id.clone(),
+                artifact_id: artifact_id.clone(),
                 conflicts,
             });
-        }
-    }
-
-    // 如果有 pom 解析信息，用真实的 artifactId 替换
-    // 这里先尝试加载项目信息做映射
-    if let Ok(project) = crate::services::pom_parser::parse_maven_project(root_path) {
-        let id_to_artifact = collect_module_artifact_ids(&project);
-        for result in &mut module_results {
-            if let Some(artifact_id) = id_to_artifact.get(&result.module_id) {
-                result.artifact_id = artifact_id.clone();
-            }
         }
     }
 
@@ -326,12 +392,16 @@ fn parse_dep_tree(output: &str, coord_re: &Regex) -> Vec<TreeDep> {
     let mut deps = Vec::new();
     let mut path_stack: Vec<String> = Vec::new();
 
-    for line in output.lines() {
-        let line = line.trim();
-        if !line.starts_with("[INFO] ") {
+    for raw_line in output.lines() {
+        // 只去掉行首空白用于匹配 "[INFO] " 前缀，必须保留前缀之后的缩进：
+        // 依赖树层级完全由前导空格/竖线决定，先 trim 会让全空格缩进的分支深度恒为 0
+        let Some(content) = raw_line.trim_start().strip_prefix("[INFO] ") else {
+            continue;
+        };
+        let content = content.trim_end();
+        if content.is_empty() {
             continue;
         }
-        let content = line[7..].trim();
 
         let indent_level = calc_indent_level(content);
 
@@ -483,19 +553,48 @@ fn find_conflicts(deps: &[TreeDep], module_id: &str) -> Vec<DependencyConflict> 
     conflicts
 }
 
-fn collect_module_artifact_ids(project: &crate::models::project::MavenProject) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    fn walk(modules: &[crate::models::module::MavenModule], map: &mut HashMap<String, String>) {
-        for m in modules {
-            map.insert(m.id.clone(), m.artifact_id.clone());
-            walk(&m.children, map);
+/// 建立 artifactId -> 候选 module_id（相对路径）列表。
+/// 项目根聚合模块不在 project.modules 中，统一以 "." 作为它的 module_id。
+fn collect_module_candidates(
+    project: &crate::models::project::MavenProject,
+) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    fn walk(
+        modules: &[crate::models::module::MavenModule],
+        map: &mut HashMap<String, Vec<String>>,
+    ) {
+        for module in modules {
+            map.entry(module.artifact_id.clone())
+                .or_default()
+                .push(module.id.clone());
+            walk(&module.children, map);
         }
     }
     walk(&project.modules, &mut map);
-    if !map.contains_key(".") {
-        map.insert(".".to_string(), project.artifact_id.clone());
+    let root_candidates = map.entry(project.artifact_id.clone()).or_default();
+    if !root_candidates.iter().any(|id| id == ".") {
+        root_candidates.push(".".to_string());
     }
     map
+}
+
+/// 按输出顺序为模块分隔行的 artifactId 匹配 module_id；
+/// 多个模块共用 artifactId 时依次分配尚未使用的候选，无法匹配时退回 artifactId。
+fn resolve_conflict_module_id(
+    artifact_name: &str,
+    candidates: &HashMap<String, Vec<String>>,
+    used: &mut HashSet<String>,
+) -> String {
+    let Some(list) = candidates.get(artifact_name) else {
+        return artifact_name.to_string();
+    };
+    if let Some(module_id) = list.iter().find(|module_id| !used.contains(*module_id)) {
+        used.insert(module_id.clone());
+        return module_id.clone();
+    }
+    list.first()
+        .cloned()
+        .unwrap_or_else(|| artifact_name.to_string())
 }
 
 /// 对字符串进行 XML 文本节点转义（& < >）
@@ -646,6 +745,67 @@ mod tests {
         let code = generate_bulk_exclusion_code(&conflicts);
         assert!(code.contains("org.slf4j"));
         assert!(code.contains("commons-logging"));
+    }
+
+    #[test]
+    fn test_resolve_conflict_module_id_handles_duplicate_artifacts() {
+        let mut candidates = HashMap::new();
+        candidates.insert(
+            "common".to_string(),
+            vec!["mod-a/common".to_string(), "mod-b/common".to_string()],
+        );
+        let mut used = HashSet::new();
+        assert_eq!(
+            resolve_conflict_module_id("common", &candidates, &mut used),
+            "mod-a/common"
+        );
+        assert_eq!(
+            resolve_conflict_module_id("common", &candidates, &mut used),
+            "mod-b/common"
+        );
+        assert_eq!(
+            resolve_conflict_module_id("unknown", &candidates, &mut used),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn test_wait_with_timeout_returns_for_finished_child() {
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cmd");
+        assert!(wait_with_timeout(&mut child, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn test_parse_dep_tree_preserves_space_indent_depth() {
+        let output = "\
+[INFO] +- org.example:lib-a:jar:1.0:compile
+[INFO] |  \\- org.example:lib-c:jar:1.0:compile
+[INFO] \\- org.example:lib-b:jar:1.0:compile
+[INFO]    \\- org.example:lib-d:jar:2.0:compile";
+        let coord_re = Regex::new(COORD_PATTERN).unwrap();
+        let deps = parse_dep_tree(output, &coord_re);
+        let lib_c = deps
+            .iter()
+            .find(|dep| dep.artifact_id == "lib-c")
+            .expect("lib-c parsed");
+        assert_eq!(
+            lib_c.dependency_path,
+            "org.example:lib-a -> org.example:lib-c"
+        );
+        let lib_d = deps
+            .iter()
+            .find(|dep| dep.artifact_id == "lib-d")
+            .expect("lib-d parsed");
+        assert_eq!(
+            lib_d.dependency_path,
+            "org.example:lib-b -> org.example:lib-d"
+        );
     }
 
     #[test]

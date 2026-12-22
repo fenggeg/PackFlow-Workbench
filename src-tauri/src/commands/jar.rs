@@ -358,6 +358,19 @@ fn sync_file(path: &Path) -> AppResult<()> {
         .map_err(|error| to_user_error(format!("无法写入文件：{}", error)))
 }
 
+/// 校验条目是否允许在线编辑写回。
+/// `read_jar_entry` 最多只读取前 1 MB，超过上限的条目无法在 UI 中拿到完整内容；
+/// 若允许覆盖写回，就会把截断后的内容静默写进归档。前端已禁用编辑，这里再兜底一次。
+fn ensure_entry_editable_size(name: &str, size: u64) -> AppResult<()> {
+    if size > MAX_ENTRY_BYTES {
+        return Err(to_user_error(format!(
+            "条目超过 1 MB，仅支持查看与复制，不支持在线编辑保存：{}",
+            name
+        )));
+    }
+    Ok(())
+}
+
 /// 重组归档并替换若干条目的内容。
 /// 流程：校验条目 → 扫描签名 → 备份原文件 → 写临时归档 → 原子替换。
 /// 签名文件（META-INF/*.SF 等）必须一并移除：内容已变，保留它们会让 Java 直接拒绝加载。
@@ -382,6 +395,7 @@ fn rewrite_entries(
         if entry.is_dir() {
             return Err(to_user_error(format!("目录条目不支持修改：{}", name)));
         }
+        ensure_entry_editable_size(name, entry.size())?;
     }
 
     let mut signatures: Vec<String> = Vec::new();
@@ -405,7 +419,6 @@ fn rewrite_entries(
     // create_new 独占创建：即使存在上次崩溃遗留的临时文件也先清掉，避免写入中途混入旧数据。
     let temp_path = path.with_file_name(format!(".{}.updating", file_name));
     let _ = std::fs::remove_file(&temp_path);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let updates: HashMap<&str, &[u8]> = updates
         .iter()
         .map(|(name, content)| (name.as_str(), content.as_slice()))
@@ -437,8 +450,22 @@ fn rewrite_entries(
             if let Some(content) = updates.get(name.as_str()) {
                 pending.remove(name.as_str());
                 written.push(name.clone());
+                // 尽量保留原条目的压缩方式、时间戳与 Unix 权限；
+                // 一律用默认选项会让脚本/资源在改写后丢失可执行位等属性
+                let compression = match entry.compression() {
+                    CompressionMethod::Stored => CompressionMethod::Stored,
+                    _ => CompressionMethod::Deflated,
+                };
+                let mut entry_options =
+                    SimpleFileOptions::default().compression_method(compression);
+                if let Some(modified) = entry.last_modified() {
+                    entry_options = entry_options.last_modified_time(modified);
+                }
+                if let Some(mode) = entry.unix_mode() {
+                    entry_options = entry_options.unix_permissions(mode);
+                }
                 writer
-                    .start_file(name.clone(), options)
+                    .start_file(name.clone(), entry_options)
                     .map_err(|error| to_user_error(format!("无法写入条目 {}：{}", name, error)))?;
                 writer
                     .write_all(content)
@@ -556,7 +583,42 @@ pub async fn update_jar_entries(
     result
 }
 
-/// 校验备份路径：必须是目标归档的同目录兄弟文件，且文件名以 `<归档名>.bak-` 开头，
+/// 备份文件名是否严格符合 `<归档名>.bak-YYYYMMDD-HHMMSSmmm[-N]` 规则。
+/// 仅校验前缀会放过 `app.jar.bak-notes.txt` 这类同目录文件。
+fn is_valid_backup_file_name(archive_file_name: &str, backup_name: &str) -> bool {
+    let prefix = format!("{}.bak-", archive_file_name);
+    let Some(suffix) = backup_name.strip_prefix(&prefix) else {
+        return false;
+    };
+    let (stamp, counter) = match suffix.split_once('-') {
+        Some((date, rest)) => match rest.split_once('-') {
+            Some((time, counter)) => (format!("{}-{}", date, time), Some(counter)),
+            None => (format!("{}-{}", date, rest), None),
+        },
+        None => return false,
+    };
+    let bytes = stamp.as_bytes();
+    let stamp_ok = bytes.len() == 18
+        && bytes[8] == b'-'
+        && bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[9..].iter().all(u8::is_ascii_digit);
+    if !stamp_ok {
+        return false;
+    }
+    match counter {
+        None => true,
+        Some(value) => {
+            !value.is_empty()
+                && value.len() <= 3
+                && value.bytes().all(|byte| byte.is_ascii_digit())
+                && value
+                    .parse::<u32>()
+                    .is_ok_and(|number| (1..=999).contains(&number))
+        }
+    }
+}
+
+/// 校验备份路径：必须是目标归档的同目录兄弟文件，且文件名符合 `<归档名>.bak-时间戳`，
 /// 防止借备份管理之名操作任意文件。
 fn ensure_backup_path(archive_raw: &str, backup_raw: &str) -> AppResult<(PathBuf, PathBuf)> {
     let archive = ensure_archive_path(archive_raw)?;
@@ -564,22 +626,28 @@ fn ensure_backup_path(archive_raw: &str, backup_raw: &str) -> AppResult<(PathBuf
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    let prefix = format!("{}.bak-", file_name);
 
     let backup = PathBuf::from(backup_raw.trim());
     if !backup.is_file() {
         return Err(to_user_error(format!("备份文件不存在：{}", backup_raw)));
     }
-    if backup.parent() != archive.parent() {
+    let same_parent = match (
+        archive.parent().and_then(|path| std::fs::canonicalize(path).ok()),
+        backup.parent().and_then(|path| std::fs::canonicalize(path).ok()),
+    ) {
+        (Some(archive_parent), Some(backup_parent)) => archive_parent == backup_parent,
+        _ => false,
+    };
+    if !same_parent {
         return Err(to_user_error("备份文件必须与归档位于同一目录。".to_string()));
     }
     let backup_name = backup
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    if !backup_name.starts_with(&prefix) {
+    if !is_valid_backup_file_name(file_name, backup_name) {
         return Err(to_user_error(format!(
-            "该文件不是 {} 的备份：{}",
+            "该文件不是 {} 的自动备份：{}",
             file_name, backup_raw
         )));
     }
@@ -597,7 +665,6 @@ pub async fn list_jar_backups(app: AppHandle, path: String) -> AppResult<Vec<Jar
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
-        let prefix = format!("{}.bak-", file_name);
         let parent = target
             .parent()
             .ok_or_else(|| to_user_error("无法定位归档所在目录。".to_string()))?;
@@ -607,7 +674,7 @@ pub async fn list_jar_backups(app: AppHandle, path: String) -> AppResult<Vec<Jar
             .map_err(|error| to_user_error(format!("无法读取归档目录：{}", error)))?;
         for item in dir.flatten() {
             let name = item.file_name().to_string_lossy().to_string();
-            if !name.starts_with(&prefix) {
+            if !is_valid_backup_file_name(file_name, &name) {
                 continue;
             }
             let meta = match item.metadata() {
@@ -659,6 +726,10 @@ pub async fn delete_jar_backups(
         if backup_paths.is_empty() {
             return Err(to_user_error("没有选择要删除的备份。".to_string()));
         }
+        // 与归档重建/恢复互斥：避免在保存或恢复过程中删掉作为回滚依据的安全备份
+        let _write_guard = ARCHIVE_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let mut deleted = 0usize;
         for backup_raw in &backup_paths {
             let (_archive, backup) = ensure_backup_path(&task_path, backup_raw)?;
@@ -691,6 +762,15 @@ pub async fn restore_jar_backup(
         let _write_guard = ARCHIVE_WRITE_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+
+        // 恢复前校验备份本身是合法归档，避免把误命名或损坏的文件覆盖到产物上
+        {
+            let backup_file = File::open(&backup)
+                .map_err(|error| to_user_error(format!("无法读取备份文件：{}", error)))?;
+            ZipArchive::new(backup_file).map_err(|error| {
+                to_user_error(format!("备份文件不是有效的归档，已取消恢复：{}", error))
+            })?;
+        }
 
         let file_name = archive
             .file_name()
@@ -745,4 +825,54 @@ pub async fn restore_jar_backup(
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_entry_editable_size, is_valid_backup_file_name, MAX_ENTRY_BYTES};
+
+    #[test]
+    fn accepts_well_formed_backup_names() {
+        assert!(is_valid_backup_file_name(
+            "app.jar",
+            "app.jar.bak-20261020-153045123"
+        ));
+        assert!(is_valid_backup_file_name(
+            "app.jar",
+            "app.jar.bak-20261020-153045123-3"
+        ));
+    }
+
+    #[test]
+    fn rejects_lookalike_backup_names() {
+        assert!(!is_valid_backup_file_name(
+            "app.jar",
+            "app.jar.bak-notes.txt"
+        ));
+        assert!(!is_valid_backup_file_name(
+            "app.jar",
+            "app.jar.bak-20261020-153045123-0"
+        ));
+        assert!(!is_valid_backup_file_name(
+            "app.jar",
+            "app.jar.bak-20261020-15304512"
+        ));
+        assert!(!is_valid_backup_file_name(
+            "app.jar",
+            "other.jar.bak-20261020-153045123"
+        ));
+    }
+
+    #[test]
+    fn rejects_editing_entry_beyond_read_limit() {
+        let error = ensure_entry_editable_size("application.yml", MAX_ENTRY_BYTES + 1)
+            .expect_err("超过读取上限的条目必须拒绝写回");
+        assert!(error.contains("不支持在线编辑保存"));
+    }
+
+    #[test]
+    fn allows_editing_entry_at_or_below_read_limit() {
+        assert!(ensure_entry_editable_size("application.yml", MAX_ENTRY_BYTES).is_ok());
+        assert!(ensure_entry_editable_size("application.yml", 128).is_ok());
+    }
 }

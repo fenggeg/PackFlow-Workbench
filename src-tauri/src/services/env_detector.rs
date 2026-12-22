@@ -2,6 +2,7 @@ use crate::models::environment::{
     BuildEnvironment, EnvironmentSettings, EnvironmentSource, EnvironmentStatus, JdkEntry,
     JdkRequirement,
 };
+use crate::services::job_object::JobObject;
 use crate::services::process_utils::CREATE_NO_WINDOW;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -9,7 +10,7 @@ use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -626,6 +627,9 @@ pub fn run_command_capture(program: &str, args: &[&str]) -> Option<(bool, String
         .creation_flags(CREATE_NO_WINDOW);
 
     let mut child = command.spawn().ok()?;
+    // `.cmd/.bat` 会经 cmd.exe 再派生 java/mvn 等孙进程；挂入 Job 才能在超时时整树回收，
+    // 否则只 kill cmd.exe 会留下孤儿 JVM 并占住管道读取线程
+    let job = JobObject::attach_child(&child);
     let mut stdout = child.stdout.take()?;
     let mut stderr = child.stderr.take()?;
 
@@ -646,15 +650,19 @@ pub fn run_command_capture(program: &str, args: &[&str]) -> Option<(bool, String
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_tree(job.as_ref(), &mut child);
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => break None,
+            Err(_) => {
+                terminate_child_tree(job.as_ref(), &mut child);
+                break None;
+            }
         }
     }?;
+    // 正常结束时也关闭 Job 句柄（KILL_ON_JOB_CLOSE），防止遗留后台孙进程
+    drop(job);
 
     let stdout_bytes = stdout_handle.join().unwrap_or_default();
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
@@ -664,6 +672,15 @@ pub fn run_command_capture(program: &str, args: &[&str]) -> Option<(bool, String
         String::from_utf8_lossy(&stderr_bytes)
     );
     Some((status.success(), combined))
+}
+
+fn terminate_child_tree(job: Option<&JobObject>, child: &mut Child) {
+    // 优先按 Job 整树终止（覆盖 cmd.exe 派生的 mvn/java 等后代）
+    if let Some(job) = job {
+        let _ = job.terminate(1);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn build_command(program: &str, args: &[&str]) -> Command {
@@ -698,7 +715,15 @@ fn path_to_string(path: impl Into<PathBuf>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::extract_local_repository;
+    use super::{extract_local_repository, run_command_capture};
+
+    #[test]
+    fn run_command_capture_returns_output_for_quick_command() {
+        let result = run_command_capture("cmd.exe", &["/C", "echo", "hello-packflow"]);
+        let (success, output) = result.expect("cmd /C echo 应当返回输出");
+        assert!(success);
+        assert!(output.contains("hello-packflow"));
+    }
 
     #[test]
     fn extracts_local_repository_with_namespace() {

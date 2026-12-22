@@ -31,11 +31,16 @@ pub fn analyze_project_dependencies(root_path: &str) -> AppResult<ModuleDependen
 
     let mut by_id = HashMap::new();
     let mut by_coordinate = HashMap::new();
+    let mut by_artifact: HashMap<String, Vec<String>> = HashMap::new();
     for module in &module_snapshots {
         by_coordinate.insert(
             (module.group_id.clone(), module.artifact_id.clone()),
             module.id.clone(),
         );
+        by_artifact
+            .entry(module.artifact_id.clone())
+            .or_default()
+            .push(module.id.clone());
         by_id.insert(module.id.clone(), module.clone());
     }
 
@@ -46,6 +51,7 @@ pub fn analyze_project_dependencies(root_path: &str) -> AppResult<ModuleDependen
         if let Some((parent_group_id, parent_artifact_id)) = parsed.parent {
             if let Some(parent_id) = resolve_internal_module(
                 &by_coordinate,
+                &by_artifact,
                 parent_group_id.as_ref().or(module.group_id.as_ref()),
                 &parent_artifact_id,
             ) {
@@ -77,6 +83,7 @@ pub fn analyze_project_dependencies(root_path: &str) -> AppResult<ModuleDependen
         for dependency in parsed.dependencies {
             if let Some(target_id) = resolve_internal_module(
                 &by_coordinate,
+                &by_artifact,
                 dependency.group_id.as_ref().or(module.group_id.as_ref()),
                 &dependency.artifact_id,
             ) {
@@ -121,18 +128,25 @@ fn flatten_modules(modules: &[MavenModule]) -> Vec<ModuleSnapshot> {
 
 fn resolve_internal_module(
     by_coordinate: &HashMap<(Option<String>, String), String>,
+    by_artifact: &HashMap<String, Vec<String>>,
     group_id: Option<&String>,
     artifact_id: &str,
 ) -> Option<String> {
-    by_coordinate
-        .get(&(group_id.cloned(), artifact_id.to_string()))
-        .cloned()
-        .or_else(|| {
-            by_coordinate
-                .iter()
-                .find(|((_, current_artifact_id), _)| current_artifact_id == artifact_id)
-                .map(|(_, module_id)| module_id.clone())
-        })
+    if let Some(module_id) = by_coordinate.get(&(group_id.cloned(), artifact_id.to_string())) {
+        return Some(module_id.clone());
+    }
+    // 只有在坐标本身缺失 groupId 时才允许按 artifactId 兜底；
+    // 有 groupId 却不匹配时说明是外部同 artifactId 依赖，不能误判成内部模块边。
+    if group_id.is_some() {
+        return None;
+    }
+    let candidates = by_artifact.get(artifact_id)?;
+    if candidates.len() == 1 {
+        candidates.first().cloned()
+    } else {
+        // 多个模块共用同一 artifactId 时无法消歧，宁可不连边也不随机选一个
+        None
+    }
 }
 
 fn normalize_path(path: &str) -> String {
@@ -401,4 +415,69 @@ fn collect_downstream_publish_chain(
 
 fn is_publish_target(module: &ModuleSnapshot) -> bool {
     !matches!(module.packaging.as_deref(), Some("pom"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_internal_module;
+    use std::collections::HashMap;
+
+    fn maps() -> (
+        HashMap<(Option<String>, String), String>,
+        HashMap<String, Vec<String>>,
+    ) {
+        let mut by_coordinate = HashMap::new();
+        by_coordinate.insert(
+            (Some("com.demo".to_string()), "core".to_string()),
+            "demo-core".to_string(),
+        );
+        let mut by_artifact = HashMap::new();
+        by_artifact.insert("core".to_string(), vec!["demo-core".to_string()]);
+        by_artifact.insert(
+            "shared".to_string(),
+            vec!["a-shared".to_string(), "b-shared".to_string()],
+        );
+        (by_coordinate, by_artifact)
+    }
+
+    #[test]
+    fn matches_exact_coordinate() {
+        let (by_coordinate, by_artifact) = maps();
+        assert_eq!(
+            resolve_internal_module(
+                &by_coordinate,
+                &by_artifact,
+                Some(&"com.demo".to_string()),
+                "core"
+            ),
+            Some("demo-core".to_string())
+        );
+    }
+
+    #[test]
+    fn does_not_match_external_dependency_with_same_artifact_id() {
+        let (by_coordinate, by_artifact) = maps();
+        assert_eq!(
+            resolve_internal_module(
+                &by_coordinate,
+                &by_artifact,
+                Some(&"org.other".to_string()),
+                "core"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn artifact_fallback_requires_unique_candidate_when_group_missing() {
+        let (by_coordinate, by_artifact) = maps();
+        assert_eq!(
+            resolve_internal_module(&by_coordinate, &by_artifact, None, "core"),
+            Some("demo-core".to_string())
+        );
+        assert_eq!(
+            resolve_internal_module(&by_coordinate, &by_artifact, None, "shared"),
+            None
+        );
+    }
 }

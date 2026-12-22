@@ -42,10 +42,11 @@ pub fn build_command_preview(payload: BuildCommandPayload) -> String {
     }
     if matches!(environment.local_repo_source, EnvironmentSource::Manual) {
         if let Some(local_repo_path) = environment.local_repo_path {
-            args.push(format!(
+            // 整条参数一起加引号：只包路径会让 `-Dmaven.repo.local="C:\Program Files\..."` 在空格处被拆开
+            args.push(quote_if_needed(format!(
                 "-Dmaven.repo.local={}",
-                quote_if_needed(local_repo_path)
-            ));
+                local_repo_path
+            )));
         }
     }
     if !options.profiles.is_empty() {
@@ -73,9 +74,79 @@ fn quote_if_needed(value: String) -> String {
             .chars()
             .any(|c| matches!(c, ' ' | '\t' | '"' | '&' | '|' | '<' | '>' | '^' | '%' | '(' | ')'))
     {
-        // Windows cmd 双引号内：内嵌 " 转义为 ""
-        format!("\"{}\"", value.replace('"', "\"\""))
+        // Windows cmd 双引号内：内嵌 " 转义为 ""（经命令行程序解析后还原为单个 "）
+        let escaped_quotes = value.replace('"', "\"\"");
+        // cmd.exe 会在解析引号前展开 %VAR%（引号挡不住）。把 % 拆成 " % " 的分段
+        // 引号拼接（相邻引号段在参数解析时仍属于同一个参数），让它保留为字面字符
+        let escaped = escaped_quotes.replace('%', "\"%\"");
+        format!("\"{}\"", escaped)
     } else {
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quote_if_needed;
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    #[test]
+    fn leaves_plain_values_unquoted() {
+        assert_eq!(quote_if_needed("abc".to_string()), "abc");
+        assert_eq!(quote_if_needed("clean".to_string()), "clean");
+    }
+
+    #[test]
+    fn quotes_values_with_spaces_or_metacharacters() {
+        assert_eq!(quote_if_needed("a b".to_string()), "\"a b\"");
+        assert_eq!(quote_if_needed("a&b".to_string()), "\"a&b\"");
+        assert_eq!(quote_if_needed("(x)".to_string()), "\"(x)\"");
+    }
+
+    #[test]
+    fn doubles_embedded_quotes() {
+        assert_eq!(quote_if_needed("a\"b".to_string()), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn splits_percent_to_prevent_env_expansion() {
+        assert_eq!(
+            quote_if_needed("a%PATH%b".to_string()),
+            "\"a\"%\"PATH\"%\"b\""
+        );
+        assert_eq!(quote_if_needed("50%".to_string()), "\"50\"%\"\"");
+    }
+
+    #[test]
+    fn quoted_value_reaches_batch_process_literally() {
+        let dir = std::env::temp_dir().join(format!("pf-quote-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let probe = dir.join("probe.cmd");
+        fs::write(&probe, "@echo off\r\necho ARG=[%1]\r\n").expect("write probe");
+        let probe_str = probe.to_string_lossy().to_string();
+
+        for raw in ["a b", "a%PF_TEST_VAR%b", "a&b", "a\"b"] {
+            let quoted = quote_if_needed(raw.to_string());
+            let line = format!("\"{}\" {}", probe_str, quoted);
+            let output = Command::new("cmd.exe")
+                .env("PF_TEST_VAR", "EXPANDED")
+                .raw_arg(format!("/S /C \"{}\"", line))
+                .output()
+                .expect("run cmd");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "cmd failed: {}", stdout);
+            assert!(
+                !stdout.contains("EXPANDED"),
+                "environment variable must not expand for {:?}: {}",
+                raw,
+                stdout
+            );
+            if raw == "a%PF_TEST_VAR%b" {
+                assert!(stdout.contains("PF_TEST_VAR"), "literal percent lost: {}", stdout);
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

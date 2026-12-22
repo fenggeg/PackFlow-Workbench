@@ -14,6 +14,7 @@ import {usePreferencesStore} from './usePreferencesStore'
 import type {
     BuildArtifact,
     BuildDiagnosis,
+    BuildEnvironment,
     BuildFinishedEvent,
     BuildHistoryRecord,
     BuildLogEvent,
@@ -56,15 +57,16 @@ interface AppState {
   ) => void
   /** 用户手工写入命令（会锁定命令，自动生成结果不再覆盖） */
   setEditableCommand: (command: string) => void
-  /** 解除命令锁定并按当前参数重新生成 */
-  resetEditableCommand: () => Promise<void>
+  /** 解除命令锁定并按当前参数重新生成；返回是否生成成功 */
+  resetEditableCommand: () => Promise<boolean>
   /** 让日志区滚动定位到包含该文本的日志行（诊断结果「定位错误」用） */
   focusLogLine: (line: string) => void
   /** 高频改动（逐字输入）走防抖，避免每次按键都发一次 IPC */
   scheduleCommandPreview: () => void
   /** 立即冲刷待执行的预览请求，开始构建前必须调用 */
   flushCommandPreview: () => Promise<void>
-  refreshCommandPreview: () => Promise<void>
+  /** 返回是否成功得到命令预览（失败时已内部提示） */
+  refreshCommandPreview: () => Promise<boolean>
   setGoals: (goals: string[]) => void
   setCommonArgs: (args: string[]) => void
   setExtraArgs: (args: string[]) => void
@@ -74,20 +76,25 @@ interface AppState {
   /** 构建前检查结果（最近一次） */
   preflight?: PreflightResult
   runPreflight: () => Promise<PreflightResult | undefined>
-  startBuild: () => Promise<void>
+  /** 返回是否真正发起了构建（预检未通过 / 被拦截 / 启动失败均为 false） */
+  startBuild: () => Promise<boolean>
   cancelBuild: () => Promise<void>
   appendBuildLog: (event: BuildLogEvent) => void
   clearBuildLogs: () => void
   finishBuild: (event: BuildFinishedEvent) => void
   loadHistoryAndTemplates: () => Promise<void>
-  deleteHistory: (historyId: string) => Promise<void>
-  rerunHistory: (record: BuildHistoryRecord) => void
-  rerunHistoryNow: (record: BuildHistoryRecord) => Promise<void>
-  saveTemplate: (name: string) => Promise<void>
-  updateTemplate: (template: BuildTemplate) => Promise<void>
+  /** 返回是否删除成功（失败时已内部提示） */
+  deleteHistory: (historyId: string) => Promise<boolean>
+  /** 载入历史参数；属于其他项目时会先切换项目。返回是否载入成功 */
+  rerunHistory: (record: BuildHistoryRecord) => Promise<boolean>
+  rerunHistoryNow: (record: BuildHistoryRecord) => Promise<boolean>
+  /** 以下写操作统一返回是否成功（失败时已内部提示） */
+  saveTemplate: (name: string) => Promise<boolean>
+  updateTemplate: (template: BuildTemplate) => Promise<boolean>
   applyTemplate: (template: BuildTemplate) => void
-  deleteTemplate: (templateId: string) => Promise<void>
-  removeArtifact: (path: string, recordOnly?: boolean) => Promise<void>
+  deleteTemplate: (templateId: string) => Promise<boolean>
+  /** 返回是否删除成功（失败时已内部提示） */
+  removeArtifact: (path: string, recordOnly?: boolean, projectRoot?: string) => Promise<boolean>
 }
 
 const envStore = () => useEnvironmentStore.getState()
@@ -127,6 +134,13 @@ const toHistoryStatus = (status: PersistedBuildStatus): BuildStatus => status
 // 日志批量缓冲：高频 Maven 输出按 ~50ms 合并写入，降低 re-render 压力
 const pendingLogBuffer: BuildLogEvent[] = []
 let logFlushTimer: ReturnType<typeof setTimeout> | null = null
+/** 日志事件单调序号：供日志列表作为稳定 key，窗口滑动时不整体重挂载 */
+let logEventSeq = 0
+
+const withLogId = (event: BuildLogEvent): BuildLogEvent => ({
+  ...event,
+  id: ++logEventSeq,
+})
 
 const flushPendingLogs = () => {
   logFlushTimer = null
@@ -144,7 +158,7 @@ const scheduleLogFlush = (event: BuildLogEvent) => {
   if (isSameBuildLogLine(last, event)) {
     return
   }
-  pendingLogBuffer.push(event)
+  pendingLogBuffer.push(withLogId(event))
   if (!logFlushTimer) {
     logFlushTimer = setTimeout(flushPendingLogs, 50)
   }
@@ -154,11 +168,11 @@ const appendSystemLog = (
   logs: BuildLogEvent[],
   buildId: string | undefined,
   line: string,
-): BuildLogEvent[] => appendBoundedItems(logs, [{
+): BuildLogEvent[] => appendBoundedItems(logs, [withLogId({
   buildId: buildId ?? 'pending',
   stream: 'system',
   line,
-}], 5000)
+})], 5000)
 
 const isSameBuildLogLine = (
   previous: BuildLogEvent | undefined,
@@ -236,6 +250,19 @@ const notifyBuildFinished = (status: PersistedBuildStatus, durationMs: number, a
 let previewRequestId = 0
 let previewTimer: ReturnType<typeof setTimeout> | null = null
 let logFocusTokenSeq = 0
+// 项目解析请求序号：快速连续切换项目时，先发后到的解析结果必须被丢弃
+let projectRequestSeq = 0
+
+/**
+ * 启动时固化的构建快照：历史记录必须描述「实际执行的构建」，
+ * 而不是构建结束时界面上可能已被修改的当前参数。
+ */
+interface LaunchSnapshot {
+  buildOptions: BuildOptions
+  selectedModules: MavenModule[]
+  environment: BuildEnvironment
+}
+let launchSnapshot: LaunchSnapshot | null = null
 
 const clearPreviewTimer = () => {
   if (previewTimer) {
@@ -301,6 +328,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       fail('构建进行中，请先停止当前构建再切换项目。')
       return
     }
+    const requestId = ++projectRequestSeq
     // 会话状态随项目切换整体作废
     session.reset()
     set({
@@ -313,6 +341,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       logs: [],
       diagnosis: undefined,
       artifacts: [],
+      preflight: undefined,
     })
     pendingLogBuffer.length = 0
     if (logFlushTimer) {
@@ -329,6 +358,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         api.parseMavenProject(rootPath),
         envStore().detectForProject(rootPath),
       ])
+      // 过期请求：已有更新的项目切换发起，丢弃本次结果
+      if (requestId !== projectRequestSeq) return
       // 注意：不要把「项目绑定的方案」回写为全局 activeProfileId。
       // 后端 detect_environment 已经按「项目绑定优先、其次全局」解析，
       // 若在这里把绑定结果提升为全局值，下一个未绑定的项目会错误地继承上一个项目的方案。
@@ -341,12 +372,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         buildOptions,
       })
       await envStore().saveLastProjectPath(project.rootPath)
+      if (requestId !== projectRequestSeq) return
       await get().refreshCommandPreview()
+      if (requestId !== projectRequestSeq) return
       void useGitStore.getState().checkGitStatus(project.rootPath)
     } catch (error) {
-      fail(getErrorMessage(error))
+      if (requestId === projectRequestSeq) {
+        fail(getErrorMessage(error))
+      }
     } finally {
-      set({loading: false})
+      if (requestId === projectRequestSeq) {
+        set({loading: false})
+      }
     }
   },
 
@@ -373,6 +410,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...state.buildOptions,
         selectedModulePath,
       },
+      preflight: undefined,
     }))
     void get().refreshCommandPreview()
   },
@@ -384,8 +422,13 @@ export const useAppStore = create<AppState>((set, get) => ({
    * 旧实现调用 parseProjectPath，会连带清空日志、产物、诊断与已选模块。
    */
   reloadProjectModules: async (rootPath: string) => {
+    const requestId = projectRequestSeq
     try {
       const project = await api.parseMavenProject(rootPath)
+      // 加载期间发生了项目切换（或当前项目已不属于该路径）：丢弃旧项目结果
+      if (requestId !== projectRequestSeq || get().project?.rootPath !== rootPath) {
+        return
+      }
       const previousPaths = get().selectedModules.map((moduleItem) => moduleItem.relativePath)
       const allModules = flattenModules(project.modules)
       const selectedModules = previousPaths
@@ -404,7 +447,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       }))
       await get().refreshCommandPreview()
     } catch (error) {
-      fail(getErrorMessage(error))
+      if (requestId === projectRequestSeq) {
+        fail(getErrorMessage(error))
+      }
     }
   },
 
@@ -417,6 +462,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         ...state.buildOptions,
         selectedModulePath: '',
       },
+      preflight: undefined,
     }))
     void get().refreshCommandPreview()
   },
@@ -484,7 +530,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         commandLocked: false,
       },
     }))
-    await get().refreshCommandPreview()
+    return get().refreshCommandPreview()
   },
 
   scheduleCommandPreview: () => {
@@ -507,7 +553,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const buildOptions = normalizeBuildOptions(get().buildOptions)
     set({buildOptions})
     if (!environment || !buildOptions.projectRoot) {
-      return
+      return false
     }
 
     const requestId = ++previewRequestId
@@ -518,7 +564,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       })
       // 仅应用最新一次请求的结果
       if (requestId !== previewRequestId) {
-        return
+        return false
       }
       // 用户已手工锁定命令时不再回写，否则「完整命令预览」里的改动会被自动生成覆盖
       set((state) => ({
@@ -529,11 +575,13 @@ export const useAppStore = create<AppState>((set, get) => ({
               editableCommand,
             },
       }))
+      return true
     } catch (error) {
       if (requestId !== previewRequestId) {
-        return
+        return false
       }
       fail(getErrorMessage(error))
+      return false
     }
   },
 
@@ -564,7 +612,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   startBuild: async () => {
-    const { buildOptions, selectedModules } = get()
+    const { buildOptions } = get()
     const environment = envStore().environment
     const session = useBuildSessionStore.getState()
     // beginStart 是同步原子迁移：占住启动权后，双击/重复触发都会在这里被挡下
@@ -573,12 +621,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (previousPhase === 'running') {
         fail('已有构建正在运行，请先停止后再开始。')
       }
-      return
+      return false
     }
     if (!environment || !buildOptions.projectRoot || !buildOptions.editableCommand.trim()) {
       session.abortStart()
       fail('请先选择项目并确认构建命令。')
-      return
+      return false
     }
 
     try {
@@ -588,16 +636,38 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!command) {
         session.abortStart()
         fail('请先选择项目并确认构建命令。')
-        return
+        return false
       }
 
       // 构建前预检：明显会失败的配置直接拦住，避免白等一轮 Maven 启动
       const preflight = await get().runPreflight()
-      if (preflight && !preflight.ok) {
+      if (!preflight) {
+        // 预检本身调用失败（IPC 异常等）：不能当成通过继续启动构建
+        session.abortStart()
+        return false
+      }
+      if (!preflight.ok) {
         session.abortStart()
         const failed = preflight.checks.filter((check) => check.status === 'fail')
         fail(`构建前检查未通过：${failed.map((check) => check.message).join(' ')}`)
-        return
+        return false
+      }
+
+      // 预检期间用户可能改过参数/环境：以此刻的状态固化启动快照，确保
+      // API 入参与最终写入历史的记录一致，且都是本次真正启动的内容
+      const launchBuildOptions = get().buildOptions
+      const launchModules = get().selectedModules
+      const launchEnvironment = envStore().environment
+      const launchCommand = launchBuildOptions.editableCommand.trim()
+      if (!launchEnvironment || !launchCommand) {
+        session.abortStart()
+        fail('请先选择项目并确认构建命令。')
+        return false
+      }
+      launchSnapshot = {
+        buildOptions: { ...launchBuildOptions },
+        selectedModules: [...launchModules],
+        environment: { ...launchEnvironment },
       }
 
       // 同步提交 RUNNING：UI 立即进入构建态；此后只剩发起 IPC 一段异步窗口
@@ -609,20 +679,20 @@ export const useAppStore = create<AppState>((set, get) => ({
         error: undefined,
       })
       useBuildProgressStore.getState().startRun({
-        totalModules: selectedModules.length > 0 ? selectedModules.length : 1,
-        goals: buildOptions.goals,
-        skipTests: buildOptions.skipTests,
+        totalModules: launchModules.length > 0 ? launchModules.length : 1,
+        goals: launchBuildOptions.goals,
+        skipTests: launchBuildOptions.skipTests,
       })
 
       try {
         const currentBuildId = await api.startBuild({
-          projectRoot: buildOptions.projectRoot,
-          command,
-          modulePath: buildOptions.selectedModulePath,
-          moduleArtifactId: moduleSelectionLabel(selectedModules, buildOptions.selectedModulePath),
-          javaHome: environment.javaHome,
-          mavenHome: environment.mavenHome,
-          useMavenWrapper: environment.useMavenWrapper,
+          projectRoot: launchBuildOptions.projectRoot,
+          command: launchCommand,
+          modulePath: launchBuildOptions.selectedModulePath,
+          moduleArtifactId: moduleSelectionLabel(launchModules, launchBuildOptions.selectedModulePath),
+          javaHome: launchEnvironment.javaHome,
+          mavenHome: launchEnvironment.mavenHome,
+          useMavenWrapper: launchEnvironment.useMavenWrapper,
         })
         session.markRunning(currentBuildId, crypto.randomUUID())
         if (useBuildSessionStore.getState().cancelling) {
@@ -639,8 +709,10 @@ export const useAppStore = create<AppState>((set, get) => ({
             throw cancelError
           }
         }
+        return true
       } catch (error) {
         const message = getErrorMessage(error)
+        launchSnapshot = null
         session.failStart()
         set((state) => ({
           error: message,
@@ -649,6 +721,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         // 同步失败给进度面板：否则 startRun 启动的 tick 会一直空转，面板永远停在"构建中"
         useBuildProgressStore.getState().fail(message)
         notifyError('构建启动失败', message)
+        return false
       }
     } finally {
       // 防御性兜底：任何停在 starting 的会话必须回滚，否则并发名额/守卫会被卡死
@@ -733,12 +806,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
     // 先冲刷缓冲日志，再读取最新 logs，确保诊断拿到完整输出
     flushPendingLogs()
-    const {
-      buildOptions,
-      selectedModules,
-      logs,
-    } = get()
-    const environment = envStore().environment
+    // 历史记录使用启动时固化的快照，避免运行期间修改参数/环境导致记录与实际执行不一致
+    const snapshot = launchSnapshot
+    const { logs } = get()
+    const buildOptions = snapshot?.buildOptions ?? get().buildOptions
+    const selectedModules = snapshot?.selectedModules ?? get().selectedModules
+    const environment = snapshot?.environment ?? envStore().environment
     const startedAt = session.startedAt
     const diagnosis = event.status === 'FAILED'
       ? diagnoseBuildFailure(event.buildId, logs, environment)
@@ -760,6 +833,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       // 记录日志文件位置，之后可在历史里回看完整日志
       logPath: event.logPath,
     }
+    launchSnapshot = null
     // 同步进度状态：失败/取消立即标记，成功则进入产物扫描阶段
     if (event.status === 'FAILED') {
       useBuildProgressStore.getState().fail(diagnosis?.summary)
@@ -828,18 +902,32 @@ export const useAppStore = create<AppState>((set, get) => ({
         history: state.history.filter((record) => record.id !== historyId),
       }))
       notifySuccess('已删除构建记录')
+      return true
     } catch (error) {
       fail(getErrorMessage(error))
+      return false
     }
   },
 
-  rerunHistory: (record: BuildHistoryRecord) => {
+  rerunHistory: async (record: BuildHistoryRecord) => {
     const session = useBuildSessionStore.getState()
     if (session.isBusy()) {
       fail('构建进行中，请先停止当前构建再载入历史参数。')
-      return
+      return false
     }
-    session.reset()
+    // 历史记录可能属于其他项目：先切换项目，避免把 A 项目的参数套在 B 项目的模块树上
+    if (get().project?.rootPath !== record.projectRoot) {
+      await get().parseProjectPath(record.projectRoot)
+      if (get().project?.rootPath !== record.projectRoot) {
+        return false
+      }
+    }
+    const latestSession = useBuildSessionStore.getState()
+    if (latestSession.isBusy()) {
+      fail('构建进行中，请先停止当前构建再载入历史参数。')
+      return false
+    }
+    latestSession.reset()
     const project = get().project
     const selectedModules = project
       ? findModulesByPaths(project.modules, record.modulePath)
@@ -861,15 +949,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       buildOptions,
       // 仅载入参数：旧记录的耗时与产物不回填，避免看起来像刚跑完
       artifacts: [],
+      preflight: undefined,
     })
+    return true
   },
 
   rerunHistoryNow: async (record: BuildHistoryRecord) => {
-    if (get().project?.rootPath !== record.projectRoot) {
-      await get().parseProjectPath(record.projectRoot)
+    const loaded = await get().rerunHistory(record)
+    if (!loaded) {
+      return false
     }
-    get().rerunHistory(record)
     await get().startBuild()
+    return true
   },
 
   saveTemplate: async (name: string) => {
@@ -877,7 +968,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const environment = envStore().environment
     if (!buildOptions.projectRoot) {
       fail('请先选择项目。')
-      return
+      return false
     }
     const template: BuildTemplate = {
       id: crypto.randomUUID(),
@@ -902,8 +993,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       await api.saveTemplate(template)
       await get().loadHistoryAndTemplates()
       notifySuccess('已保存构建模板', name)
+      return true
     } catch (error) {
       fail(getErrorMessage(error))
+      return false
     }
   },
 
@@ -911,8 +1004,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       await api.saveTemplate(template)
       await get().loadHistoryAndTemplates()
+      return true
     } catch (error) {
       fail(getErrorMessage(error))
+      return false
     }
   },
 
@@ -951,6 +1046,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         commandLocked: false,
       }),
       artifacts: [],
+      preflight: undefined,
     }))
     void get().refreshCommandPreview()
     notifySuccess('已应用构建模板', template.name)
@@ -961,23 +1057,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       await api.deleteTemplate(templateId)
       await get().loadHistoryAndTemplates()
       notifySuccess('已删除构建模板')
+      return true
     } catch (error) {
       fail(getErrorMessage(error))
+      return false
     }
   },
 
-  removeArtifact: async (path: string, recordOnly?: boolean) => {
-    const projectRoot = get().project?.rootPath
+  removeArtifact: async (path: string, recordOnly?: boolean, projectRoot?: string) => {
+    const ownerProjectRoot = projectRoot?.trim() || get().project?.rootPath
     // 物理删除必须有项目根目录做路径约束，缺失时后端会拒绝，这里提前给出明确提示
-    if (!recordOnly && !projectRoot) {
+    if (!recordOnly && !ownerProjectRoot) {
       fail('缺少项目根目录，已拒绝删除文件。')
-      return
+      return false
     }
     try {
-      await api.deleteBuildArtifact(path, recordOnly, projectRoot)
+      await api.deleteBuildArtifact(path, recordOnly, ownerProjectRoot)
     } catch (error) {
       fail(getErrorMessage(error))
-      return
+      return false
     }
     const currentState = get()
     const changedHistoryRecords: BuildHistoryRecord[] = []
@@ -1002,6 +1100,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (error) {
       fail(getErrorMessage(error))
     }
+    return true
   },
 }))
 
@@ -1010,6 +1109,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 useEnvironmentStore.subscribe((state, previous) => {
   if (state.environment === previous.environment && state.environmentSettings === previous.environmentSettings) {
     return
+  }
+  // 环境变化后旧的构建前检查结果作废
+  if (useAppStore.getState().preflight) {
+    useAppStore.setState({preflight: undefined})
   }
   const app = useAppStore.getState()
   // 项目解析期间由 parseProjectPath 自己冲刷；构建推进中重写命令没有意义

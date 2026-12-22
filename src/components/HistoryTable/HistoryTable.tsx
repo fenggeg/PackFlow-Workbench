@@ -26,6 +26,7 @@ import {useAppStore} from '@/store/useAppStore'
 import {describeError, notifyError, notifySuccess} from '@/store/useFeedbackStore'
 import {LogConsole} from '@/components/common/LogConsole'
 import type {BuildHistoryRecord} from '@/types/domain'
+import {copyText} from '@/utils/clipboard'
 import {downloadTextFile, timestampSuffix, toCsv, withBom} from '@/utils/download'
 import {classifyLogLine} from '@/utils/format'
 
@@ -161,7 +162,7 @@ export function HistoryTable() {
 
   const handleCopyCommand = async (record: BuildHistoryRecord) => {
     try {
-      await navigator.clipboard?.writeText(record.command)
+      await copyText(record.command)
       notifySuccess('已复制命令')
     } catch (error) {
       notifyError('复制命令失败', describeError(error))
@@ -172,8 +173,10 @@ export function HistoryTable() {
     if (!rerunTarget) return
     setRerunning(true)
     try {
-      await rerunHistoryNow(rerunTarget)
-      setRerunTarget(null)
+      const loaded = await rerunHistoryNow(rerunTarget)
+      if (loaded) {
+        setRerunTarget(null)
+      }
     } catch (error) {
       notifyError('重跑失败', describeError(error))
     } finally {
@@ -272,8 +275,11 @@ export function HistoryTable() {
                             size="iconSm"
                             aria-label="载入参数"
                             onClick={() => {
-                              rerunHistory(record)
-                              notifySuccess('已载入该记录的构建参数')
+                              void rerunHistory(record).then((loaded) => {
+                                if (loaded) {
+                                  notifySuccess('已载入该记录的构建参数')
+                                }
+                              })
                             }}
                           >
                             <RotateCcw className="opacity-60" />
@@ -544,8 +550,11 @@ export function HistoryTable() {
             <Button
               variant="destructive"
               onClick={() => {
-                if (deleteTarget) void deleteHistory(deleteTarget.id)
-                setDeleteTarget(null)
+                if (!deleteTarget) return
+                const targetId = deleteTarget.id
+                void deleteHistory(targetId).then((deleted) => {
+                  if (deleted) setDeleteTarget(null)
+                })
               }}
             >
               删除

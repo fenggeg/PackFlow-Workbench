@@ -3,7 +3,7 @@ import {useAppStore} from './useAppStore'
 import {useBuildSessionStore} from './useBuildSessionStore'
 import {useEnvironmentStore} from './useEnvironmentStore'
 import {createDefaultBuildOptions} from '@/services/tauri-api'
-import type {BuildEnvironment} from '@/types/domain'
+import type {BuildEnvironment, MavenProject} from '@/types/domain'
 
 const {previewMock} = vi.hoisted(() => ({previewMock: vi.fn()}))
 
@@ -41,6 +41,12 @@ describe('useAppStore 命令锁定', () => {
     useBuildSessionStore.getState().reset()
     useEnvironmentStore.setState({environment})
     useAppStore.setState({
+      project: {
+        rootPath: 'D:/repo/scs',
+        rootPomPath: 'D:/repo/scs/pom.xml',
+        artifactId: 'scs',
+        modules: [],
+      } as MavenProject,
       buildOptions: createDefaultBuildOptions('D:/repo/scs', ''),
     })
   })
@@ -73,8 +79,8 @@ describe('useAppStore 命令锁定', () => {
     expect(state.buildOptions.editableCommand).toBe(GENERATED)
   })
 
-  it('重跑历史会锁定历史命令，避免被重新生成覆盖', () => {
-    useAppStore.getState().rerunHistory({
+  it('重跑历史会锁定历史命令，避免被重新生成覆盖', async () => {
+    await useAppStore.getState().rerunHistory({
       id: 'history-1',
       createdAt: new Date().toISOString(),
       projectRoot: 'D:/repo/scs',

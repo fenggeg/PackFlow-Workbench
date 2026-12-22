@@ -23,6 +23,8 @@ const moduleToTreeNode = (moduleItem: MavenModule): TreeNodeData => ({
   key: moduleItem.id,
   title: shortenArtifactId(moduleItem.artifactId),
   meta: moduleItem.relativePath || '根项目',
+  // Tree 会用 search 再过滤一次，必须带上完整 artifactId，否则显示标题被缩短后搜不到
+  searchText: `${moduleItem.artifactId} ${moduleItem.relativePath}`,
   children: moduleItem.children?.map(moduleToTreeNode),
 })
 

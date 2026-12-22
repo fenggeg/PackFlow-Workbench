@@ -1,35 +1,25 @@
 import {create} from 'zustand'
 import {api} from '../services/tauri-api'
 import {getErrorMessage} from '../utils/errors'
-import type {
-    BuildEnvironment,
-    EnvironmentProfile,
-    EnvironmentSettings,
-} from '../types/domain'
+import {notifyError} from './useFeedbackStore'
+import type {BuildEnvironment, EnvironmentSettings} from '../types/domain'
 
 interface EnvironmentState {
   environment?: BuildEnvironment
   environmentSettings?: EnvironmentSettings
   savedProjectPaths: string[]
-  error?: string
+  /** 最近一次检测所属的项目根目录：刷新/保存环境时作为默认 projectRoot，避免丢失 Wrapper 与 JDK 需求 */
+  activeProjectRoot: string
   loadSettings: () => Promise<void>
   detectForProject: (rootPath: string) => Promise<void>
-  refreshEnvironment: (projectRoot?: string) => Promise<void>
-  updateEnvironment: (settings: EnvironmentSettings, projectRoot?: string) => Promise<void>
-  applyEnvironmentProfile: (profileId: string, projectRoot?: string) => Promise<void>
-  saveEnvironmentProfile: (name: string, projectRoot?: string) => Promise<void>
-  deleteEnvironmentProfile: (profileId: string, projectRoot?: string) => Promise<void>
-  bindProjectProfile: (projectPath: string, profileId: string) => Promise<void>
-  unbindProjectProfile: (projectPath: string) => Promise<void>
+  /** 返回是否刷新成功（失败时已内部提示） */
+  refreshEnvironment: (projectRoot?: string) => Promise<boolean>
+  /** 返回是否保存成功（失败时已内部提示） */
+  updateEnvironment: (settings: EnvironmentSettings, projectRoot?: string) => Promise<boolean>
   getBoundProfileId: (projectPath: string) => string | undefined
-  syncActiveProfileId: (profileId: string | undefined) => Promise<void>
   saveLastProjectPath: (rootPath: string) => Promise<void>
   removeSavedProject: (rootPath: string) => Promise<void>
 }
-
-const emptyEnvironmentSettings = (): EnvironmentSettings => ({
-  profiles: [],
-})
 
 /** 与后端 normalize_project_key 保持一致：统一分隔符方向、去掉结尾分隔符 */
 const normalizeProjectKey = (path: string) =>
@@ -55,23 +45,15 @@ const upsertProjectPath = (paths: string[], rootPath: string) => {
   ].slice(0, 20)
 }
 
-const createProfileFromEnvironment = (
-  name: string,
-  environment?: BuildEnvironment,
-  existingId?: string,
-): EnvironmentProfile => ({
-  id: existingId ?? crypto.randomUUID(),
-  name: name.trim(),
-  javaHome: environment?.javaHome,
-  mavenHome: environment?.mavenHome,
-  settingsXmlPath: environment?.settingsXmlPath,
-  localRepoPath: environment?.localRepoPath,
-  useMavenWrapper: environment?.useMavenWrapper ?? false,
-  updatedAt: new Date().toISOString(),
-})
+/**
+ * 请求序号：项目切换或并发刷新时，只允许最新一次检测结果写入 store，
+ * 避免旧请求迟到覆盖新项目的环境状态。
+ */
+let environmentRequestSeq = 0
 
 export const useEnvironmentStore = create<EnvironmentState>((set, get) => ({
   savedProjectPaths: [],
+  activeProjectRoot: '',
 
   loadSettings: async () => {
     try {
@@ -90,8 +72,12 @@ export const useEnvironmentStore = create<EnvironmentState>((set, get) => ({
   },
 
   detectForProject: async (rootPath: string) => {
+    const requestId = ++environmentRequestSeq
+    // 同步记录项目根目录：后续 refreshEnvironment/updateEnvironment 未显式传参时沿用
+    set({activeProjectRoot: rootPath})
     try {
       const environment = await api.detectEnvironment(rootPath)
+      if (requestId !== environmentRequestSeq) return
       set({environment})
     } catch {
       // Ignore detection errors.
@@ -99,133 +85,48 @@ export const useEnvironmentStore = create<EnvironmentState>((set, get) => ({
   },
 
   refreshEnvironment: async (projectRoot?: string) => {
+    const root = projectRoot ?? get().activeProjectRoot
+    const requestId = ++environmentRequestSeq
+    set({activeProjectRoot: root})
     try {
       // 用户主动刷新：强制丢弃后端探测缓存，确保拿到最新环境
-      const environment = await api.detectEnvironment(projectRoot ?? '', true)
-      const environmentSettings = await api.loadEnvironmentSettings()
+      const [environment, environmentSettings] = await Promise.all([
+        api.detectEnvironment(root, true),
+        api.loadEnvironmentSettings(),
+      ])
+      if (requestId !== environmentRequestSeq) return false
       set({environment, environmentSettings})
+      return true
     } catch (error) {
-      set({error: getErrorMessage(error)})
+      if (requestId === environmentRequestSeq) {
+        notifyError('刷新环境失败', getErrorMessage(error))
+      }
+      return false
     }
   },
 
   updateEnvironment: async (settings: EnvironmentSettings, projectRoot?: string) => {
+    const root = projectRoot ?? get().activeProjectRoot
+    const requestId = ++environmentRequestSeq
+    set({activeProjectRoot: root})
     try {
       await api.saveEnvironmentSettings({
         ...settings,
         profiles: settings.profiles ?? [],
         projectPaths: get().savedProjectPaths,
       })
+      // 保存期间切换了项目：不要把旧项目的检测结果写到新项目上
+      if (root !== get().activeProjectRoot) return false
       const environmentSettings = await api.loadEnvironmentSettings()
-      const environment = await api.detectEnvironment(projectRoot ?? '')
+      const environment = await api.detectEnvironment(root)
+      if (requestId !== environmentRequestSeq) return false
       set({environment, environmentSettings})
+      return true
     } catch (error) {
-      set({error: getErrorMessage(error)})
-    }
-  },
-
-  applyEnvironmentProfile: async (profileId: string, projectRoot?: string) => {
-    const {environmentSettings} = get()
-    const profile = environmentSettings?.profiles.find((item) => item.id === profileId)
-    if (!profile) {
-      return
-    }
-
-    try {
-      await api.saveEnvironmentSettings({
-        ...(environmentSettings ?? emptyEnvironmentSettings()),
-        activeProfileId: profile.id,
-        profiles: environmentSettings?.profiles ?? [],
-        projectPaths: get().savedProjectPaths,
-      })
-      const nextSettings = await api.loadEnvironmentSettings()
-      const environment = await api.detectEnvironment(projectRoot ?? '')
-      set({environment, environmentSettings: nextSettings})
-    } catch (error) {
-      set({error: getErrorMessage(error)})
-    }
-  },
-
-  saveEnvironmentProfile: async (name: string, projectRoot?: string) => {
-    const trimmedName = name.trim()
-    if (!trimmedName) {
-      return
-    }
-
-    const {environmentSettings, environment} = get()
-    const baseSettings = environmentSettings ?? emptyEnvironmentSettings()
-    const existing = baseSettings.profiles.find((profile) => profile.name === trimmedName)
-    const profile = createProfileFromEnvironment(trimmedName, environment, existing?.id)
-    const profiles = [
-      profile,
-      ...baseSettings.profiles.filter((item) => item.id !== profile.id),
-    ].slice(0, 12)
-
-    try {
-      await api.saveEnvironmentSettings({
-        ...baseSettings,
-        activeProfileId: profile.id,
-        profiles,
-        projectPaths: get().savedProjectPaths,
-      })
-      const nextSettings = await api.loadEnvironmentSettings()
-      const env = await api.detectEnvironment(projectRoot ?? '')
-      set({environment: env, environmentSettings: nextSettings})
-    } catch (error) {
-      set({error: getErrorMessage(error)})
-    }
-  },
-
-  deleteEnvironmentProfile: async (profileId: string, projectRoot?: string) => {
-    const {environmentSettings} = get()
-    const profiles = (environmentSettings?.profiles ?? []).filter(
-      (profile) => profile.id !== profileId,
-    )
-    const activeProfileId = environmentSettings?.activeProfileId === profileId
-      ? undefined
-      : environmentSettings?.activeProfileId
-
-    // 清理该方案的所有项目绑定
-    const bindings = environmentSettings?.projectProfileBindings ?? {}
-    const nextBindings = Object.fromEntries(
-      Object.entries(bindings).filter(([, pid]) => pid !== profileId),
-    )
-
-    try {
-      await api.saveEnvironmentSettings({
-        ...(environmentSettings ?? emptyEnvironmentSettings()),
-        activeProfileId,
-        profiles,
-        projectProfileBindings: nextBindings,
-        projectPaths: get().savedProjectPaths,
-      })
-      const nextSettings = await api.loadEnvironmentSettings()
-      const environment = await api.detectEnvironment(projectRoot ?? '')
-      set({environment, environmentSettings: nextSettings})
-    } catch (error) {
-      set({error: getErrorMessage(error)})
-    }
-  },
-
-  bindProjectProfile: async (projectPath: string, profileId: string) => {
-    try {
-      await api.bindProjectProfile(projectPath, profileId)
-      const nextSettings = await api.loadEnvironmentSettings()
-      const environment = await api.detectEnvironment(projectPath)
-      set({environment, environmentSettings: nextSettings})
-    } catch (error) {
-      set({error: getErrorMessage(error)})
-    }
-  },
-
-  unbindProjectProfile: async (projectPath: string) => {
-    try {
-      await api.unbindProjectProfile(projectPath)
-      const nextSettings = await api.loadEnvironmentSettings()
-      const environment = await api.detectEnvironment(projectPath)
-      set({environment, environmentSettings: nextSettings})
-    } catch (error) {
-      set({error: getErrorMessage(error)})
+      if (requestId === environmentRequestSeq) {
+        notifyError('保存环境配置失败', getErrorMessage(error))
+      }
+      return false
     }
   },
 
@@ -237,20 +138,6 @@ export const useEnvironmentStore = create<EnvironmentState>((set, get) => ({
       (item) => normalizeProjectKey(item).toLowerCase() === key.toLowerCase(),
     )
     return matched ? bindings[matched] : undefined
-  },
-
-  syncActiveProfileId: async (profileId: string | undefined) => {
-    const settings = get().environmentSettings
-    if (settings) {
-      const updated = { ...settings, activeProfileId: profileId }
-      set({ environmentSettings: updated })
-      // 持久化到后端，确保重启后 profile 状态一致
-      try {
-        await api.saveEnvironmentSettings(updated)
-      } catch {
-        // 持久化失败不影响当前使用
-      }
-    }
   },
 
   saveLastProjectPath: async (rootPath: string) => {
@@ -267,7 +154,7 @@ export const useEnvironmentStore = create<EnvironmentState>((set, get) => ({
         savedProjectPaths: normalizeProjectPaths(settings.projectPaths ?? []),
       })
     } catch (error) {
-      set({error: getErrorMessage(error)})
+      notifyError('移除项目路径失败', getErrorMessage(error))
     }
   },
 }))

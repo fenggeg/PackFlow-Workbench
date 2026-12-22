@@ -224,72 +224,6 @@ fn same_path(left: &str, right: &str) -> bool {
 }
 
 #[tauri::command]
-pub async fn bind_project_profile(
-    app: AppHandle,
-    project_path: String,
-    profile_id: String,
-) -> AppResult<()> {
-    app_logger::log_info(
-        &app,
-        "settings.project_profile.bind",
-        format!("project_path={}, profile_id={}", project_path, profile_id),
-    );
-    let task_app = app.clone();
-    let result = blocking::run(move || {
-        settings_repo::update(&task_app, |current| {
-            // 校验方案是否存在
-            if !current.profiles.iter().any(|p| p.id == profile_id) {
-                return Err(format!("环境方案 {} 不存在", profile_id));
-            }
-            // key 规范化后再写入：与 resolve_active_profile 的查找规则保持一致
-            let key = env_detector::normalize_project_key(&project_path);
-            current
-                .project_profile_bindings
-                .insert(key, profile_id);
-            Ok(())
-        })
-    })
-    .await;
-    if let Err(error) = &result {
-        app_logger::log_error(&app, "settings.project_profile.bind.failed", format!("error={}", error));
-    }
-    result
-}
-
-#[tauri::command]
-pub async fn unbind_project_profile(
-    app: AppHandle,
-    project_path: String,
-) -> AppResult<()> {
-    app_logger::log_info(
-        &app,
-        "settings.project_profile.unbind",
-        format!("project_path={}", project_path),
-    );
-    let task_app = app.clone();
-    let result = blocking::run(move || {
-        settings_repo::update(&task_app, |current| {
-            // 解绑同样按规范化 key 查找，避免大小写/尾斜杠差异导致解绑不掉
-            let key = env_detector::normalize_project_key(&project_path);
-            let stale_key = current
-                .project_profile_bindings
-                .keys()
-                .find(|existing| env_detector::normalize_project_key(existing).eq_ignore_ascii_case(&key))
-                .cloned();
-            if let Some(stale_key) = stale_key {
-                current.project_profile_bindings.remove(&stale_key);
-            }
-            Ok(())
-        })
-    })
-    .await;
-    if let Err(error) = &result {
-        app_logger::log_error(&app, "settings.project_profile.unbind.failed", format!("error={}", error));
-    }
-    result
-}
-
-#[tauri::command]
 pub async fn scan_system_jdks(app: AppHandle) -> AppResult<Vec<JdkEntry>> {
     app_logger::log_info(&app, "jdk.scan.start", "开始扫描系统 JDK");
     let task_app = app.clone();
@@ -297,17 +231,21 @@ pub async fn scan_system_jdks(app: AppHandle) -> AppResult<Vec<JdkEntry>> {
         // 扫描耗时且只读系统状态，放在锁外；合并与保存的读改写在锁内完成
         let scanned = jdk_scanner::scan_system_jdks();
         settings_repo::update(&task_app, |current| {
-            // 合并到现有注册表，保留手工添加的条目
+            // 合并到现有注册表：手工条目优先保留（自定义名称/来源/id 不能被扫描结果覆盖），
+            // 扫描结果只补充尚未登记过的路径
             let existing_manual: Vec<JdkEntry> = current
                 .jdk_registry
                 .iter()
                 .filter(|e| matches!(e.source, crate::models::environment::JdkSource::Manual))
                 .cloned()
                 .collect();
-            let mut merged = scanned;
-            for entry in existing_manual {
-                if !merged.iter().any(|e| e.path.eq_ignore_ascii_case(&entry.path)) {
-                    merged.push(entry);
+            let mut merged = existing_manual;
+            for scanned_entry in scanned {
+                if !merged
+                    .iter()
+                    .any(|e| e.path.eq_ignore_ascii_case(&scanned_entry.path))
+                {
+                    merged.push(scanned_entry);
                 }
             }
             // 扫描会重建注册表（扫描项 is_default=false），这里恢复原有的默认 JDK，
@@ -411,7 +349,20 @@ pub async fn remove_jdk_from_registry(app: AppHandle, jdk_id: String) -> AppResu
     let task_app = app.clone();
     blocking::run(move || {
         settings_repo::update(&task_app, |current| {
+            let Some(removed_default) = current
+                .jdk_registry
+                .iter()
+                .find(|e| e.id == jdk_id)
+                .map(|e| e.is_default)
+            else {
+                return Err(format!("JDK 注册表中不存在该条目：{}", jdk_id));
+            };
             current.jdk_registry.retain(|e| e.id != jdk_id);
+            if removed_default {
+                if let Some(next_default) = current.jdk_registry.first_mut() {
+                    next_default.is_default = true;
+                }
+            }
             Ok(())
         })
     })
@@ -424,6 +375,9 @@ pub async fn set_default_jdk(app: AppHandle, jdk_id: String) -> AppResult<()> {
     let task_app = app.clone();
     blocking::run(move || {
         settings_repo::update(&task_app, |current| {
+            if !current.jdk_registry.iter().any(|e| e.id == jdk_id) {
+                return Err(format!("JDK 注册表中不存在该条目：{}", jdk_id));
+            }
             for entry in &mut current.jdk_registry {
                 entry.is_default = entry.id == jdk_id;
             }

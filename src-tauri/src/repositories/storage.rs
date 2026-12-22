@@ -25,18 +25,18 @@ impl DatabasePool {
         let path = database_path(app)?;
         let conn = Connection::open(&path)
             .map_err(|error| to_user_error(format!("无法打开本地数据库：{}", error)))?;
-        // busy_timeout 必须设置：默认 0 会在并发写入（构建结束保存历史 + 切换项目写设置）
-        // 时立刻返回 SQLITE_BUSY，导致历史/设置静默丢失。
+        // busy_timeout 必须最先设置：默认 0 会在并发写入（构建结束保存历史 + 切换项目写设置）
+        // 时立刻返回 SQLITE_BUSY；放在 journal_mode=WAL 之后时，切模式本身就可能先撞上 BUSY。
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys = ON;",
         )
         .map_err(|error| to_user_error(format!("无法设置数据库模式：{}", error)))?;
 
-        if !self.initialized.load(Ordering::Relaxed) {
+        if !self.initialized.load(Ordering::Acquire) {
             let _guard = self.schema_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.initialized.load(Ordering::Relaxed) {
+            if !self.initialized.load(Ordering::Acquire) {
                 initialize_database(&conn)?;
-                self.initialized.store(true, Ordering::Relaxed);
+                self.initialized.store(true, Ordering::Release);
             }
         }
         Ok(conn)
@@ -85,7 +85,7 @@ fn initialize_database(connection: &Connection) -> AppResult<()> {
 /// 数据库文件被外部替换（恢复备份）后调用：让连接池重新检查并初始化 schema
 pub fn reset_schema_state(app: &AppHandle) {
     if let Some(pool) = app.try_state::<DatabasePool>() {
-        pool.initialized.store(false, Ordering::Relaxed);
+        pool.initialized.store(false, Ordering::Release);
         // 触发一次连接，确保新文件被打开并完成 schema 初始化
         let _ = open_database(app);
     }

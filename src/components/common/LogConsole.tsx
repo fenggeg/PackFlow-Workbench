@@ -3,12 +3,15 @@ import type {MutableRefObject, UIEvent} from 'react'
 import {Copy, X} from 'lucide-react'
 import {cn} from '@/lib/utils'
 import {describeError, notifyError, notifySuccess} from '@/store/useFeedbackStore'
+import {copyText} from '@/utils/clipboard'
 import {sanitizeLogLine} from '@/utils/logText'
 
 export type LogLineTone = '' | 'success' | 'error' | 'warn' | 'warning'
 
 interface LogConsoleProps {
   lines: readonly string[]
+  /** 与 lines 一一对应的稳定 key（如日志事件 id）；缺省时退化为窗口偏移 + 下标 */
+  lineKeys?: readonly (string | number)[]
   classifyLine?: (line: string) => LogLineTone
   className?: string
   emptyTitle: string
@@ -60,6 +63,7 @@ const toneTextClass: Record<string, string> = {
 
 export const LogConsole = forwardRef<HTMLDivElement, LogConsoleProps>(function LogConsole({
   lines,
+  lineKeys,
   classifyLine,
   className,
   emptyTitle,
@@ -121,7 +125,7 @@ export const LogConsole = forwardRef<HTMLDivElement, LogConsoleProps>(function L
     const selected = window.getSelection()?.toString() ?? ''
     if (!selected.trim()) return
     try {
-      await navigator.clipboard?.writeText(selected)
+      await copyText(selected)
       notifySuccess(`已复制 ${selected.trim().split('\n').length} 行选中日志`)
       window.getSelection()?.removeAllRanges()
       setHasSelection(false)
@@ -183,20 +187,27 @@ export const LogConsole = forwardRef<HTMLDivElement, LogConsoleProps>(function L
               仅渲染最近 {renderLimit} 行（已折叠较早的 {hiddenCount} 行），复制/下载仍包含完整日志。
             </div>
           ) : null}
-          {renderedLines.map((item, index) => (
-            <pre
-              key={`${keyPrefix}-${offset + index}`}
-              data-log-index={offset + index}
-              className={cn(
-                // log-line 提供悬挂缩进 + 显式允许鼠标选中
-                'log-line m-0 cursor-text py-px text-[12px] leading-5 text-[var(--console-text)]',
-                wrap ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre',
-                toneTextClass[item.tone],
-              )}
-            >
-              {highlight ? renderHighlighted(item.line, highlight, highlightRegex) : item.line}
-            </pre>
-          ))}
+          {renderedLines.map((item, index) => {
+            // 优先使用稳定 key：日志窗口滑动时（超过 renderLimit）旧行不会被整体卸载重挂载
+            const stableKey = lineKeys?.[offset + index]
+            const key = stableKey !== undefined
+              ? `${keyPrefix}-${stableKey}`
+              : `${keyPrefix}-${offset + index}`
+            return (
+              <pre
+                key={key}
+                data-log-index={offset + index}
+                className={cn(
+                  // log-line 提供悬挂缩进 + 显式允许鼠标选中
+                  'log-line m-0 cursor-text py-px text-[12px] leading-5 text-[var(--console-text)]',
+                  wrap ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre',
+                  toneTextClass[item.tone],
+                )}
+              >
+                {highlight ? renderHighlighted(item.line, highlight, highlightRegex) : item.line}
+              </pre>
+            )
+          })}
         </>
       )}
     </div>

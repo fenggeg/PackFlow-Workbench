@@ -1,10 +1,18 @@
 import {Info} from 'lucide-react'
+import {useState} from 'react'
 import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
 import {Checkbox} from '@/components/ui/checkbox'
 import {Input} from '@/components/ui/input'
 import {Tooltip, TooltipContent, TooltipTrigger} from '@/components/ui/tooltip'
 import {useAppStore} from '@/store/useAppStore'
 import {splitArgs} from '@/utils/format'
+
+/** Profiles 支持逗号或空格分隔；单独拆分避免逗号被当成 profile 名称的一部分 */
+const splitProfiles = (input: string): string[] =>
+  input
+    .split(/[\s,]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
 
 function HelpTip({help}: {help: string}) {
   return (
@@ -69,6 +77,11 @@ export function BuildOptionsPanel() {
   // 预设开关与手写参数分开存储，互不覆盖；顺序由 store 归一化保证
   const checkedCommonArgs = buildOptions.commonArgs ?? []
   const extraArgs = buildOptions.extraArgs ?? []
+  // 输入框本地草稿：受控值来自数组导致输入的逗号/空格被立刻吃掉，无法正常键入多个值
+  const [profilesDraft, setProfilesDraft] = useState<string | null>(null)
+  const [extraArgsDraft, setExtraArgsDraft] = useState<string | null>(null)
+  const profilesText = profilesDraft ?? buildOptions.profiles.join(',')
+  const extraArgsText = extraArgsDraft ?? extraArgs.join(' ')
 
   const toggleCommonArg = (value: string, checked: boolean) => {
     setCommonArgs(
@@ -152,8 +165,13 @@ export function BuildOptionsPanel() {
           </span>
           <Input
             placeholder="例如 dev,test"
-            value={buildOptions.profiles.join(',')}
-            onChange={(event) => setBuildOption('profiles', splitArgs(event.target.value))}
+            value={profilesText}
+            onChange={(event) => {
+              const raw = event.target.value
+              setProfilesDraft(raw)
+              setBuildOption('profiles', splitProfiles(raw))
+            }}
+            onBlur={() => setProfilesDraft(null)}
           />
         </label>
         <label className="flex flex-col gap-1.5 text-[13px]">
@@ -163,8 +181,13 @@ export function BuildOptionsPanel() {
           </span>
           <Input
             placeholder="例如 -DskipDocker"
-            value={extraArgs.join(' ')}
-            onChange={(event) => setExtraArgs(splitArgs(event.target.value))}
+            value={extraArgsText}
+            onChange={(event) => {
+              const raw = event.target.value
+              setExtraArgsDraft(raw)
+              setExtraArgs(splitArgs(raw))
+            }}
+            onBlur={() => setExtraArgsDraft(null)}
           />
         </label>
       </CardContent>

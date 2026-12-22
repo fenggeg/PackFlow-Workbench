@@ -10,44 +10,48 @@ use std::process::Command;
 use tauri::AppHandle;
 
 #[tauri::command]
-pub fn open_path_in_explorer(app: AppHandle, path: String) -> AppResult<()> {
-    app_logger::log_info(&app, "filesystem.open.start", format!("path={}", path));
-    let target = PathBuf::from(&path);
-    let existing_target = if target.exists() {
-        target.clone()
-    } else {
-        nearest_existing_parent(&target).ok_or_else(|| {
-            app_logger::log_error(
+pub async fn open_path_in_explorer(app: AppHandle, path: String) -> AppResult<()> {
+    // 路径探测与启动 explorer 放到后台线程，网络盘路径不会卡住主线程
+    blocking::run(move || {
+        app_logger::log_info(&app, "filesystem.open.start", format!("path={}", path));
+        let target = PathBuf::from(&path);
+        let existing_target = if target.exists() {
+            target.clone()
+        } else {
+            nearest_existing_parent(&target).ok_or_else(|| {
+                app_logger::log_error(
+                    &app,
+                    "filesystem.open.failed",
+                    format!("path={}, error=路径不存在且没有可打开的上级目录", path),
+                );
+                to_user_error(format!("路径不存在：{}", path))
+            })?
+        };
+
+        let mut command = Command::new("explorer");
+        if target.exists() && target.is_file() {
+            command.arg("/select,").arg(target);
+        } else {
+            command.arg(existing_target);
+        }
+        let result = command
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|error| to_user_error(format!("无法打开资源管理器：{}", error)));
+
+        match &result {
+            Ok(_) => app_logger::log_info(&app, "filesystem.open.success", format!("path={}", path)),
+            Err(error) => app_logger::log_error(
                 &app,
                 "filesystem.open.failed",
-                format!("path={}, error=路径不存在且没有可打开的上级目录", path),
-            );
-            to_user_error(format!("路径不存在：{}", path))
-        })?
-    };
+                format!("path={}, error={}", path, error),
+            ),
+        }
+        result?;
 
-    let mut command = Command::new("explorer");
-    if target.exists() && target.is_file() {
-        command.arg("/select,").arg(target);
-    } else {
-        command.arg(existing_target);
-    }
-    let result = command
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|error| to_user_error(format!("无法打开资源管理器：{}", error)));
-
-    match &result {
-        Ok(_) => app_logger::log_info(&app, "filesystem.open.success", format!("path={}", path)),
-        Err(error) => app_logger::log_error(
-            &app,
-            "filesystem.open.failed",
-            format!("path={}, error={}", path, error),
-        ),
-    }
-    result?;
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -259,6 +263,23 @@ fn scan_target_dir(
 
 /// 识别构建产物文件类型。除 jar/war 外，补充常见的 zip/ear 与 tar.gz 分发包，
 /// 避免前端静态资源包、分发压缩包被漏掉。
+/// 删除产物的路径约束：
+/// - 位于项目根目录内；
+/// - 直接位于名为 `target` 的目录下（与产物扫描范围一致）；
+/// - 文件名符合构建产物扩展名；
+/// - 项目根确实是 Maven 项目（存在 pom.xml）。
+fn is_artifact_target_path(canonical_root: &Path, canonical_target: &Path) -> bool {
+    if !canonical_target.starts_with(canonical_root) {
+        return false;
+    }
+    let in_target_dir = canonical_target
+        .parent()
+        .and_then(|parent| parent.file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("target"));
+    in_target_dir && is_package_file(canonical_target) && canonical_root.join("pom.xml").is_file()
+}
+
 fn is_package_file(path: &Path) -> bool {
     let file_name = path
         .file_name()
@@ -338,23 +359,35 @@ pub async fn delete_build_artifact(
             }
         };
         let root_path = PathBuf::from(root);
-        let target_ok = match (fs::canonicalize(&target), fs::canonicalize(&root_path)) {
-            (Ok(canonical_target), Ok(canonical_root)) => canonical_target.starts_with(&canonical_root),
-            _ => false,
+        let (canonical_target, canonical_root) = match (fs::canonicalize(&target), fs::canonicalize(&root_path)) {
+            (Ok(canonical_target), Ok(canonical_root)) => (canonical_target, canonical_root),
+            _ => {
+                app_logger::log_error(
+                    &app,
+                    "filesystem.artifact.delete.rejected",
+                    format!("path={}, root={}, error=路径无法解析", path, root),
+                );
+                return Err(to_user_error(format!(
+                    "拒绝删除项目目录之外的文件：{}",
+                    path
+                )));
+            }
         };
-        if !target_ok {
+        // 仅允许删除项目根下 target 目录中、符合构建产物类型的文件，避免被传入的
+        // project_root 放大成任意文件删除。项目根必须真的包含 pom.xml。
+        if !is_artifact_target_path(&canonical_root, &canonical_target) {
             app_logger::log_error(
                 &app,
                 "filesystem.artifact.delete.rejected",
-                format!("path={}, root={}, error=路径不在项目目录内", path, root),
+                format!("path={}, root={}, error=不是项目 target 目录下的构建产物", path, root),
             );
             return Err(to_user_error(format!(
-                "拒绝删除项目目录之外的文件：{}",
+                "只允许删除项目 target 目录下的构建产物：{}",
                 path
             )));
         }
 
-        fs::remove_file(&target).map_err(|error| {
+        fs::remove_file(&canonical_target).map_err(|error| {
             app_logger::log_error(
                 &app,
                 "filesystem.artifact.delete.failed",
@@ -372,14 +405,6 @@ pub async fn delete_build_artifact(
     .await
 }
 
-#[tauri::command]
-pub fn check_files_exist(paths: Vec<String>) -> AppResult<Vec<String>> {
-    Ok(paths
-        .into_iter()
-        .filter(|p| Path::new(p).exists())
-        .collect())
-}
-
 fn nearest_existing_parent(path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .skip(1)
@@ -392,4 +417,34 @@ fn is_ignored_dir(path: &Path) -> bool {
         path.file_name().and_then(|name| name.to_str()),
         Some(".git") | Some("node_modules") | Some("dist") | Some(".idea")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_artifact_target_path;
+    use std::fs;
+
+    #[test]
+    fn allows_only_target_package_files_under_maven_project() {
+        let root = std::env::temp_dir().join(format!("packflow-fs-test-{}", uuid::Uuid::new_v4()));
+        let target = root.join("module").join("target");
+        fs::create_dir_all(&target).expect("create temp target dir");
+        fs::write(root.join("pom.xml"), "<project/>").expect("write pom");
+        let artifact = target.join("app.jar");
+        let source = root.join("module").join("App.java");
+        let non_package = target.join("notes.txt");
+        fs::write(&artifact, b"jar").expect("write artifact");
+        fs::write(&source, b"src").expect("write source");
+        fs::write(&non_package, b"txt").expect("write non package");
+
+        assert!(is_artifact_target_path(&root, &artifact));
+        assert!(!is_artifact_target_path(&root, &source));
+        assert!(!is_artifact_target_path(&root, &non_package));
+        assert!(!is_artifact_target_path(
+            &root.join("other-project"),
+            &artifact
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -17,6 +17,7 @@ import {buildEnvironmentCenterItems, sourceText, statusToneOf} from '@/services/
 import {selectLocalDirectory, selectLocalFile} from '@/services/tauri-api'
 import {useAppStore} from '@/store/useAppStore'
 import {useEnvironmentStore} from '@/store/useEnvironmentStore'
+import {describeError, notifyError} from '@/store/useFeedbackStore'
 import type {EnvironmentProfile} from '@/types/domain'
 import {JdkRegistryPanel} from './JdkRegistryPanel'
 
@@ -82,12 +83,12 @@ export function EnvPanel() {
     if (currentProjectPath) {
       nextBindings[currentProjectPath] = profile.id
     }
-    await updateEnvironment({
+    return updateEnvironment({
       ...baseSettings,
       activeProfileId: profile.id,
       projectProfileBindings: nextBindings,
       profiles: [profile, ...profiles.filter((p) => p.id !== profile.id)],
-    })
+    }, currentProjectPath || undefined)
   }
 
   const handleSelectJdk = async (jdkPath: string) => {
@@ -100,33 +101,54 @@ export function EnvPanel() {
     await saveProjectEnv({javaHome: undefined})
   }
 
+  /** 选择本地路径：失败时统一提示，避免未处理的 Promise 拒绝 */
+  const pickDraftPath = async (
+    picker: () => Promise<string | null>,
+    apply: (value: string) => void,
+    failureTitle: string,
+  ) => {
+    try {
+      const selected = await picker()
+      if (selected) apply(selected)
+    } catch (error) {
+      notifyError(failureTitle, describeError(error))
+    }
+  }
+
   const jdkItem = items.find((i) => i.key === 'jdk')
   const otherItems = items.filter((i) => i.key !== 'jdk')
   const hasProject = Boolean(currentProjectPath)
 
-  const renderSummary = (item: (typeof items)[number], onClick?: () => void) => (
-    <div
-      key={item.key}
-      className={
-        onClick
-          ? 'flex cursor-pointer flex-col gap-1 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2 transition-colors hover:bg-[var(--accent)]'
-          : 'flex flex-col gap-1 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2'
-      }
-      onClick={onClick}
-    >
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-[13px] font-medium">
-          {item.title}
-          {onClick ? <ArrowLeftRight className="ml-1.5 inline size-3 text-[var(--muted-foreground)]" /> : null}
-        </span>
-        <StatusPill tone={statusToneOf(item.status)}>{item.value}</StatusPill>
-        <StatusPill>{sourceText(item.source)}</StatusPill>
+  const renderSummary = (item: (typeof items)[number], onClick?: () => void) => {
+    const content = (
+      <>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[13px] font-medium">
+            {item.title}
+            {onClick ? <ArrowLeftRight className="ml-1.5 inline size-3 text-[var(--muted-foreground)]" /> : null}
+          </span>
+          <StatusPill tone={statusToneOf(item.status)}>{item.value}</StatusPill>
+          <StatusPill>{sourceText(item.source)}</StatusPill>
+        </div>
+        <div className="truncate text-[12px] text-[var(--muted-foreground)]" title={item.detail}>
+          {item.detail}
+        </div>
+      </>
+    )
+    const className = onClick
+      ? 'flex w-full cursor-pointer flex-col gap-1 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2 text-left transition-colors hover:bg-[var(--accent)]'
+      : 'flex flex-col gap-1 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2'
+    // 可点击摘要必须是语义化 button，支持 Tab 聚焦与 Enter/Space 触发
+    return onClick ? (
+      <button key={item.key} type="button" className={className} onClick={onClick}>
+        {content}
+      </button>
+    ) : (
+      <div key={item.key} className={className}>
+        {content}
       </div>
-      <div className="truncate text-[12px] text-[var(--muted-foreground)]" title={item.detail}>
-        {item.detail}
-      </div>
-    </div>
-  )
+    )
+  }
 
   return (
     <Card>
@@ -143,7 +165,7 @@ export function EnvPanel() {
           </Tooltip>
           <Tooltip>
             <TooltipTrigger asChild>
-              <Button variant="ghost" size="iconSm" aria-label="刷新环境" onClick={() => void refreshEnvironment()}>
+              <Button variant="ghost" size="iconSm" aria-label="刷新环境" onClick={() => void refreshEnvironment(currentProjectPath || undefined)}>
                 <RefreshCw />
               </Button>
             </TooltipTrigger>
@@ -262,10 +284,13 @@ export function EnvPanel() {
                   variant="secondary"
                   size="icon"
                   aria-label="选择 mvn.cmd"
-                  onClick={async () => {
-                    const selected = await selectLocalFile('选择 mvn.cmd')
-                    if (selected) setPathDraft((draft) => ({...draft, maven: selected}))
-                  }}
+                  onClick={() =>
+                    void pickDraftPath(
+                      () => selectLocalFile('选择 mvn.cmd'),
+                      (maven) => setPathDraft((draft) => ({...draft, maven})),
+                      '选择 mvn.cmd 失败',
+                    )
+                  }
                 >
                   <FileSearch />
                 </Button>
@@ -273,10 +298,13 @@ export function EnvPanel() {
                   variant="secondary"
                   size="icon"
                   aria-label="选择 Maven 目录"
-                  onClick={async () => {
-                    const selected = await selectLocalDirectory('选择 Maven 目录')
-                    if (selected) setPathDraft((draft) => ({...draft, maven: selected}))
-                  }}
+                  onClick={() =>
+                    void pickDraftPath(
+                      () => selectLocalDirectory('选择 Maven 目录'),
+                      (maven) => setPathDraft((draft) => ({...draft, maven})),
+                      '选择 Maven 目录失败',
+                    )
+                  }
                 >
                   <FolderOpen />
                 </Button>
@@ -298,10 +326,13 @@ export function EnvPanel() {
                   variant="secondary"
                   size="icon"
                   aria-label="选择 settings.xml"
-                  onClick={async () => {
-                    const selected = await selectLocalFile('选择 settings.xml')
-                    if (selected) setPathDraft((draft) => ({...draft, settings: selected}))
-                  }}
+                  onClick={() =>
+                    void pickDraftPath(
+                      () => selectLocalFile('选择 settings.xml'),
+                      (settings) => setPathDraft((draft) => ({...draft, settings})),
+                      '选择 settings.xml 失败',
+                    )
+                  }
                 >
                   <FileSearch />
                 </Button>
@@ -323,10 +354,13 @@ export function EnvPanel() {
                   variant="secondary"
                   size="icon"
                   aria-label="选择本地仓库目录"
-                  onClick={async () => {
-                    const selected = await selectLocalDirectory('选择本地仓库目录')
-                    if (selected) setPathDraft((draft) => ({...draft, repo: selected}))
-                  }}
+                  onClick={() =>
+                    void pickDraftPath(
+                      () => selectLocalDirectory('选择本地仓库目录'),
+                      (repo) => setPathDraft((draft) => ({...draft, repo})),
+                      '选择本地仓库目录失败',
+                    )
+                  }
                 >
                   <FolderOpen />
                 </Button>
@@ -343,13 +377,13 @@ export function EnvPanel() {
               onClick={async () => {
                 setSavingPaths(true)
                 try {
-                  // 一次性提交三个路径，避免多次写入互相覆盖
-                  await saveProjectEnv({
+                  // 一次性提交三个路径，避免多次写入互相覆盖；保存失败由 store 统一提示
+                  const saved = await saveProjectEnv({
                     mavenHome: pathDraft.maven.trim() || undefined,
                     settingsXmlPath: pathDraft.settings.trim() || undefined,
                     localRepoPath: pathDraft.repo.trim() || undefined,
                   })
-                  setPathModalOpen(false)
+                  if (saved) setPathModalOpen(false)
                 } finally {
                   setSavingPaths(false)
                 }

@@ -418,8 +418,62 @@ fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\")
 }
 
+/// 读取 `<properties>` 下的全部属性，用于解析 `${...}` 占位符。
+fn read_properties(project: &Node) -> HashMap<String, String> {
+    let mut properties = HashMap::new();
+    let Some(node) = direct_child(*project, "properties") else {
+        return properties;
+    };
+    for child in node.children().filter(|child| child.is_element()) {
+        if let Some(text) = child.text() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                properties.insert(child.tag_name().name().to_string(), trimmed.to_string());
+            }
+        }
+    }
+    properties
+}
+
+/// 递归解析 `${key}` 占位符（最多 8 层，避免循环引用）。
+/// 引用了未定义属性时返回 None，调用方据此跳过该候选值而非返回未解析的占位符。
+fn resolve_property_placeholders(
+    value: &str,
+    properties: &HashMap<String, String>,
+) -> Option<String> {
+    const MAX_DEPTH: usize = 8;
+
+    fn resolve(value: &str, properties: &HashMap<String, String>, depth: usize) -> Option<String> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let mut result = String::new();
+        let mut rest = value;
+        while let Some(start) = rest.find("${") {
+            result.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let end = after.find('}')?;
+            let key = after[..end].trim();
+            let replacement = properties.get(key)?;
+            let resolved = resolve(replacement, properties, depth + 1)?;
+            result.push_str(&resolved);
+            rest = &after[end + 1..];
+        }
+        result.push_str(rest);
+        let resolved = result.trim();
+        if resolved.is_empty() {
+            None
+        } else {
+            Some(resolved.to_string())
+        }
+    }
+
+    resolve(value, properties, 0)
+}
+
 /// 从 pom.xml 的 project 节点提取 JDK 版本需求
 fn extract_jdk_requirement(project: &Node) -> Option<JdkRequirement> {
+    let properties = read_properties(project);
     // 1. 优先查找 <properties> 中的属性
     if let Some(props) = direct_child(*project, "properties") {
         let candidates = [
@@ -429,22 +483,33 @@ fn extract_jdk_requirement(project: &Node) -> Option<JdkRequirement> {
             ("java.version", JdkRequirementSource::JavaVersion),
         ];
         for (tag, source) in &candidates {
-            if let Some(value) = child_text(props, tag) {
-                let resolved_major = parse_java_major(&value);
-                return Some(JdkRequirement {
-                    version_spec: value,
-                    source: source.clone(),
-                    resolved_major,
-                });
+            // 常见写法 maven.compiler.target=${java.version}，需要解析后再判断，
+            // 未解析的占位符不能作为需求直接返回，否则会跳过 JDK 匹配
+            let Some(value) = child_text(props, tag)
+                .and_then(|raw| resolve_property_placeholders(&raw, &properties))
+            else {
+                continue;
+            };
+            if value.starts_with("${") {
+                continue;
             }
+            let resolved_major = parse_java_major(&value);
+            return Some(JdkRequirement {
+                version_spec: value,
+                source: source.clone(),
+                resolved_major,
+            });
         }
     }
     // 2. fallback: <build><plugins><maven-compiler-plugin><configuration>
-    extract_from_compiler_plugin(project)
+    extract_from_compiler_plugin(project, &properties)
 }
 
 /// 从 maven-compiler-plugin 的 <configuration> 中提取 JDK 需求
-fn extract_from_compiler_plugin(project: &Node) -> Option<JdkRequirement> {
+fn extract_from_compiler_plugin(
+    project: &Node,
+    properties: &HashMap<String, String>,
+) -> Option<JdkRequirement> {
     let build = direct_child(*project, "build")?;
     let plugins = direct_child(build, "plugins")?;
     for plugin in plugins.children() {
@@ -462,18 +527,21 @@ fn extract_from_compiler_plugin(project: &Node) -> Option<JdkRequirement> {
                 ("source", JdkRequirementSource::MavenCompilerPlugin),
             ];
             for (tag, source) in &candidates {
-                if let Some(value) = child_text(config, tag) {
-                    // 跳过属性占位符如 ${maven.compiler.release}
-                    if value.starts_with("${") {
-                        continue;
-                    }
-                    let resolved_major = parse_java_major(&value);
-                    return Some(JdkRequirement {
-                        version_spec: value,
-                        source: source.clone(),
-                        resolved_major,
-                    });
+                let Some(value) = child_text(config, tag)
+                    .and_then(|raw| resolve_property_placeholders(&raw, properties))
+                else {
+                    continue;
+                };
+                // 配置里引用了本 POM 未定义的属性（如父 POM 的 ${java.version}）时跳过
+                if value.starts_with("${") {
+                    continue;
                 }
+                let resolved_major = parse_java_major(&value);
+                return Some(JdkRequirement {
+                    version_spec: value,
+                    source: source.clone(),
+                    resolved_major,
+                });
             }
         }
     }
@@ -510,4 +578,90 @@ pub fn extract_jdk_requirement_from_file(path: &Path) -> AppResult<Option<JdkReq
         .find(|node| node.is_element() && node.tag_name().name() == "project")
         .ok_or_else(|| "POM 中缺少 project 根节点".to_string())?;
     Ok(extract_jdk_requirement(&project))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_jdk_requirement, resolve_property_placeholders};
+    use roxmltree::Document;
+    use std::collections::HashMap;
+
+    fn requirement_of(xml: &str) -> Option<super::JdkRequirement> {
+        let document = Document::parse(xml).expect("parse pom");
+        let project = document
+            .descendants()
+            .find(|node| node.is_element() && node.tag_name().name() == "project")
+            .expect("project node");
+        extract_jdk_requirement(&project)
+    }
+
+    #[test]
+    fn resolves_placeholder_in_compiler_target() {
+        let requirement = requirement_of(
+            r#"<project>
+              <properties>
+                <java.version>17</java.version>
+                <maven.compiler.target>${java.version}</maven.compiler.target>
+              </properties>
+            </project>"#,
+        )
+        .expect("should detect jdk requirement");
+        assert_eq!(requirement.version_spec, "17");
+        assert_eq!(requirement.resolved_major, Some(17));
+    }
+
+    #[test]
+    fn skips_unresolved_candidate_and_uses_next_one() {
+        let requirement = requirement_of(
+            r#"<project>
+              <properties>
+                <maven.compiler.target>${missing.property}</maven.compiler.target>
+                <maven.compiler.source>11</maven.compiler.source>
+              </properties>
+            </project>"#,
+        )
+        .expect("should fall back to source");
+        assert_eq!(requirement.version_spec, "11");
+        assert_eq!(requirement.resolved_major, Some(11));
+    }
+
+    #[test]
+    fn resolves_compiler_plugin_configuration_placeholder() {
+        let requirement = requirement_of(
+            r#"<project>
+              <properties>
+                <java.version>21</java.version>
+              </properties>
+              <build>
+                <plugins>
+                  <plugin>
+                    <artifactId>maven-compiler-plugin</artifactId>
+                    <configuration>
+                      <release>${java.version}</release>
+                    </configuration>
+                  </plugin>
+                </plugins>
+              </build>
+            </project>"#,
+        )
+        .expect("should detect plugin requirement");
+        assert_eq!(requirement.version_spec, "21");
+        assert_eq!(requirement.resolved_major, Some(21));
+    }
+
+    #[test]
+    fn resolves_chained_placeholders_and_rejects_cycles() {
+        let mut properties = HashMap::new();
+        properties.insert("java.version".to_string(), "17".to_string());
+        properties.insert("target".to_string(), "${java.version}".to_string());
+        assert_eq!(
+            resolve_property_placeholders("${target}", &properties),
+            Some("17".to_string())
+        );
+
+        let mut cyclic = HashMap::new();
+        cyclic.insert("a".to_string(), "${b}".to_string());
+        cyclic.insert("b".to_string(), "${a}".to_string());
+        assert_eq!(resolve_property_placeholders("${a}", &cyclic), None);
+    }
 }

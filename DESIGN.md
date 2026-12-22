@@ -6,7 +6,7 @@
 
 ## 2. Product Context
 
-- **What the product does:** Windows 桌面端 Maven 多模块构建工作台：选项目、拼命令、跑构建、管构件、SSH 部署。
+- **What the product does:** Windows 桌面端 Maven 多模块构建工作台：选项目、拼命令、跑构建、管构件、看历史。
 - **Who it's for:** 后端 / DevOps 工程师，每天长时间盯着构建状态与日志，厌恶无意义动效与营销感文案。
 - **Adjacent brands (feel like these):** Vercel Dashboard（近单色、发丝线、黑主按钮）、Stripe Dashboard（克制的语义色、表格即主角）、Linear（高密度、字重分层、几乎无阴影）。
 - **Distant brand (do not feel like this):** 老版 Ant Design Pro 后台——彩色 Tag 满屏、卡片圆角大而软、信息靠颜色堆砌而非排版。
@@ -65,7 +65,7 @@
 
 - **Register:** technical，短句。
 - **Sentence rhythm:** 标签 2–4 字；提示句 ≤ 20 字；错误信息含「原因 + 下一步动作」。
-- **Words this brand uses:** 构建、部署、构件、模块、命令、重试。
+- **Words this brand uses:** 构建、产物、构件、模块、命令、重试。
 - **Words this brand refuses:** 赋能、无缝、轻松搞定、智能管家、精彩、Oops。
 - **Address:** 「你」→ 直接祈使：「选择项目」「重试构建」，不写「请您选择」。
 

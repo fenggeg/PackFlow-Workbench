@@ -2,7 +2,7 @@ use crate::error::{to_user_error, AppResult};
 use crate::repositories::storage;
 use crate::services::{app_logger, blocking};
 use rusqlite::backup::Backup;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -13,10 +13,6 @@ const SQLITE_HEADER: &[u8] = b"SQLite format 3";
 // 库较大时分批进行，避免长时间持有读锁阻塞其他命令。
 const BACKUP_STEP_PAGES: i32 = 64;
 const BACKUP_STEP_PACE: Duration = Duration::from_millis(5);
-
-fn db_file(app: &AppHandle) -> AppResult<PathBuf> {
-    Ok(storage::app_data_dir(app)?.join("app.sqlite3"))
-}
 
 /// 备份本地数据库。
 /// 使用 SQLite 在线备份 API 生成一致快照：即使有其他命令正在写库，
@@ -56,7 +52,8 @@ pub async fn backup_app_data(app: AppHandle, target_path: String) -> AppResult<S
 }
 
 /// 从备份文件恢复本地数据库。
-/// 会校验文件头确实是 SQLite，避免误把任意文件写进数据目录。
+/// 先校验文件头与 SQLite 完整性，再用 SQLite 在线备份 API 写入当前数据库连接：
+/// 不替换磁盘文件，避免与并发连接、-wal/-shm 残留互相踩踏；其他连接也能直接看到新数据。
 #[tauri::command]
 pub async fn restore_app_data(app: AppHandle, source_path: String) -> AppResult<()> {
     app_logger::log_info(
@@ -83,52 +80,30 @@ pub async fn restore_app_data(app: AppHandle, source_path: String) -> AppResult<
             }
         }
 
-        let target = db_file(&task_app)?;
-        // 旧库的 -wal/-shm 校验和只对旧库自洽：残留到替换后的新库上，
-        // 下次打开时 WAL recovery 会把旧页回放进新库，造成新旧数据混合甚至损坏。
-        // 删除失败说明还有连接占用着数据库（Windows 上打开的文件无法删除），
-        // 此时放弃恢复，原库保持原样。
-        let wal_path = target.with_extension("sqlite3-wal");
-        let shm_path = target.with_extension("sqlite3-shm");
-        for stale in [&wal_path, &shm_path] {
-            if stale.exists() {
-                fs::remove_file(stale).map_err(|error| {
-                    to_user_error(format!(
-                        "本地数据库正被占用（{}），请停止正在进行的任务后重试恢复。",
-                        error
-                    ))
-                })?;
-            }
+        // 只校验文件头还不够：截断/损坏的库同样满足魔数，必须跑完整性检查
+        let source_connection = Connection::open_with_flags(&source, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| to_user_error(format!("无法打开备份文件：{}", error)))?;
+        let integrity: String = source_connection
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(|error| to_user_error(format!("备份文件完整性检查失败，已取消恢复：{}", error)))?;
+        if integrity != "ok" {
+            return Err(to_user_error(format!(
+                "备份文件已损坏（完整性检查未通过：{}），已取消恢复。",
+                integrity
+            )));
         }
-        // 先落地为临时文件再替换，避免中途失败留下半截数据库；
-        // 替换前强制落盘，防止掉电后留下 0 字节的目标文件。
-        let temp = target.with_extension("sqlite3.restore");
-        fs::copy(&source, &temp)
-            .map_err(|error| to_user_error(format!("无法读取备份文件：{}", error)))?;
+
+        // 通过在线备份 API 覆盖当前数据库：SQLite 内部负责加锁与 WAL 一致性，
+        // 不会出现「删 WAL 与替换文件之间被并发连接重建」的竞态
+        let mut destination = storage::open_database(&task_app)?;
         {
-            let handle = fs::OpenOptions::new()
-                .write(true)
-                .open(&temp)
-                .map_err(|error| to_user_error(format!("无法读取备份文件：{}", error)))?;
-            handle
-                .sync_all()
-                .map_err(|error| to_user_error(format!("无法写入备份文件：{}", error)))?;
+            let backup = Backup::new(&source_connection, &mut destination)
+                .map_err(|error| to_user_error(format!("无法初始化数据库恢复：{}", error)))?;
+            backup
+                .run_to_completion(BACKUP_STEP_PAGES, BACKUP_STEP_PACE, None)
+                .map_err(|error| to_user_error(format!("无法写入恢复数据：{}", error)))?;
         }
-        fs::rename(&temp, &target)
-            .map_err(|error| to_user_error(format!("无法替换本地数据库：{}", error)))?;
-        // 兜底：极小概率下 WAL 在上面的删除与替换之间被并发连接重建，再清一次
-        for stale in [&wal_path, &shm_path] {
-            if stale.exists() {
-                let _ = fs::remove_file(stale);
-                if stale.exists() {
-                    return Err(to_user_error(
-                        "恢复完成，但数据库缓存文件仍被占用且无法删除，请立即重启应用，否则恢复的数据可能无法正确加载。"
-                            .to_string(),
-                    ));
-                }
-            }
-        }
-        // 文件已替换，让连接池重新检查 schema
+        // 让连接池重新检查 schema
         storage::reset_schema_state(&task_app);
         Ok(())
     })
@@ -204,7 +179,15 @@ pub async fn read_text_file(
         }
         let bytes = fs::read(&target)
             .map_err(|error| to_user_error(format!("无法读取文件：{}", error)))?;
-        Ok(String::from_utf8_lossy(&bytes).to_string())
+        // 优先按 UTF-8 解码，失败时回退 GBK，兼容中文 Windows 下 Maven 产生的日志
+        let content = match std::str::from_utf8(&bytes) {
+            Ok(value) => value.to_string(),
+            Err(_) => {
+                let (decoded, _, _) = encoding_rs::GBK.decode(&bytes);
+                decoded.into_owned()
+            }
+        };
+        Ok(content)
     })
     .await;
     match &result {
@@ -222,5 +205,5 @@ pub async fn read_text_file(
 #[tauri::command]
 pub async fn open_app_data_dir(app: AppHandle) -> AppResult<()> {
     let dir = storage::app_data_dir(&app)?;
-    crate::commands::filesystem::open_path_in_explorer(app, dir.to_string_lossy().to_string())
+    crate::commands::filesystem::open_path_in_explorer(app, dir.to_string_lossy().to_string()).await
 }

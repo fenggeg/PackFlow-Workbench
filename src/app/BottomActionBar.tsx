@@ -18,6 +18,7 @@ import {useAppStore} from '@/store/useAppStore'
 import {useBuildProgressStore} from '@/store/useBuildProgressStore'
 import {describeError, notifyError, notifySuccess} from '@/store/useFeedbackStore'
 import type {BuildStatus} from '@/types/domain'
+import {copyText} from '@/utils/clipboard'
 
 const statusText: Record<BuildStatus, string> = {
   IDLE: '待构建',
@@ -82,7 +83,7 @@ export function BottomActionBar() {
 
   const copyCommand = async () => {
     try {
-      await navigator.clipboard?.writeText(buildOptions.editableCommand)
+      await copyText(buildOptions.editableCommand)
       notifySuccess('已复制构建命令')
     } catch (error) {
       notifyError('复制命令失败', describeError(error))
@@ -94,14 +95,14 @@ export function BottomActionBar() {
     try {
       if (commandLocked) {
         // 锁定时直接刷新不会写回，必须先解除锁定
-        await resetEditableCommand()
-        notifySuccess('已解除命令锁定并按当前参数重新生成')
+        if (await resetEditableCommand()) {
+          notifySuccess('已解除命令锁定并按当前参数重新生成')
+        }
         return
       }
-      await refreshCommandPreview()
-      notifySuccess('已按当前参数重新生成命令')
-    } catch (error) {
-      notifyError('生成命令失败', describeError(error))
+      if (await refreshCommandPreview()) {
+        notifySuccess('已按当前参数重新生成命令')
+      }
     } finally {
       setPreviewing(false)
     }

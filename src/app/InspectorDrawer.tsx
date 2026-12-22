@@ -17,6 +17,8 @@ import {useBuildSessionStore} from '@/store/useBuildSessionStore'
 import {useBuildProgressStore} from '@/store/useBuildProgressStore'
 import {useAppStore} from '@/store/useAppStore'
 import {type InspectorTab, useNavigationStore} from '@/store/navigationStore'
+import {copyText} from '@/utils/clipboard'
+import {describeError, notifyError, notifySuccess} from '@/store/useFeedbackStore'
 import {diagnosisCategoryText} from '@/utils/format'
 import {buildStatusLabel} from './buildStatusText'
 import {useInspectorAvailable} from './inspectorAvailability'
@@ -94,7 +96,17 @@ export function InspectorDrawer() {
               size="sm"
               className="h-7 gap-1.5"
               disabled={!diagnosis}
-              onClick={() => void navigator.clipboard?.writeText(diagnosisText)}
+              onClick={() => {
+                if (!diagnosisText) return
+                void (async () => {
+                  try {
+                    await copyText(diagnosisText)
+                    notifySuccess('已复制诊断结果')
+                  } catch (error) {
+                    notifyError('复制诊断失败', describeError(error))
+                  }
+                })()
+              }}
             >
               <Copy className="size-3.5" />
               复制

@@ -38,6 +38,8 @@ import type {
   JarInspection,
 } from '@/types/domain'
 import {formatBytes} from '@/utils/buildStats'
+import {copyText} from '@/utils/clipboard'
+import {isJarEntryEditable} from '@/utils/jarEntryEdit'
 import {
   buildJarTree,
   collectDirectoryKeys,
@@ -205,17 +207,23 @@ export function JarInspectorDialog({
 
   const activeTab = tabs.find((tab) => tab.name === activeName)
   const dirtyTabs = useMemo(
-    () => tabs.filter((tab) => tab.editing && tab.content !== undefined && tab.draft !== tab.content),
+    () =>
+      tabs.filter(
+        (tab) =>
+          isJarEntryEditable(tab)
+          && tab.editing
+          && tab.draft !== tab.content,
+      ),
     [tabs],
   )
   const isDirty = (tab: EntryTab) =>
-    tab.editing && tab.content !== undefined && tab.draft !== tab.content
+    isJarEntryEditable(tab) && tab.editing && tab.draft !== tab.content
 
   const copyEntryContent = async () => {
     const text = activeTab?.editing ? activeTab.draft : activeTab?.content
     if (!text) return
     try {
-      await navigator.clipboard?.writeText(text)
+      await copyText(text)
       notifySuccess('已复制条目内容')
     } catch (err) {
       notifyInfo('复制失败', describeError(err))
@@ -223,7 +231,15 @@ export function JarInspectorDialog({
   }
 
   const startEdit = () => {
-    if (!activeTab?.content && activeTab?.content !== '') return
+    if (!activeTab) return
+    if (activeTab.truncated) {
+      notifyInfo(
+        '无法编辑该条目',
+        '条目超过 1 MB，仅加载了前 1 MB；写回会截断文件内容，因此暂不支持在线编辑。',
+      )
+      return
+    }
+    if (activeTab.content === undefined) return
     patchTab(activeTab.name, {editing: true})
   }
 
@@ -250,6 +266,10 @@ export function JarInspectorDialog({
 
   const saveAll = async () => {
     if (!inspection || dirtyTabs.length === 0) return
+    if (dirtyTabs.some((tab) => tab.truncated)) {
+      notifyError('无法保存截断的条目', '条目超过 1 MB，仅加载了前 1 MB，写回会截断文件内容。')
+      return
+    }
     setSaving(true)
     try {
       const result = await api.updateJarEntries(
@@ -457,42 +477,42 @@ export function JarInspectorDialog({
                   <ArrowLeft className="size-3.5" />
                 </Button>
                 {tabs.map((tab) => (
-                  <button
+                  <div
                     key={tab.name}
-                    type="button"
-                    title={tab.name}
                     className={
                       tab.name === activeName
                         ? 'flex h-7 max-w-64 shrink-0 items-center gap-1 rounded-t-[var(--radius-md)] border border-b-0 border-[var(--border)] bg-[var(--card)] px-2 text-[12px] font-medium'
                         : 'flex h-7 max-w-64 shrink-0 items-center gap-1 rounded-t-[var(--radius-md)] border border-transparent px-2 text-[12px] text-[var(--muted-foreground)] hover:bg-[var(--accent)]'
                     }
-                    onClick={() => setActiveName(tab.name)}
                   >
-                    {isDirty(tab) ? (
-                      <span className="size-1.5 shrink-0 rounded-full bg-[var(--warning)]" />
-                    ) : null}
-                    <span className="min-w-0 truncate font-[family-name:var(--font-mono)]">
-                      {tab.name.split('/').pop()}
-                    </span>
-                    <span
-                      role="button"
-                      aria-label="关闭标签"
-                      tabIndex={-1}
-                      className="flex size-4 shrink-0 items-center justify-center rounded hover:bg-[var(--muted)]"
-                      onClick={(event) => {
-                        event.stopPropagation()
-                        closeTab(tab)
-                      }}
+                    <button
+                      type="button"
+                      title={tab.name}
+                      className="flex min-w-0 cursor-pointer items-center gap-1 border-0 bg-transparent p-0 text-inherit"
+                      onClick={() => setActiveName(tab.name)}
+                    >
+                      {isDirty(tab) ? (
+                        <span className="size-1.5 shrink-0 rounded-full bg-[var(--warning)]" />
+                      ) : null}
+                      <span className="min-w-0 truncate font-[family-name:var(--font-mono)]">
+                        {tab.name.split('/').pop()}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`关闭标签 ${tab.name}`}
+                      className="flex size-4 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent p-0 hover:bg-[var(--muted)]"
+                      onClick={() => closeTab(tab)}
                     >
                       <X className="size-3" />
-                    </span>
-                  </button>
+                    </button>
+                  </div>
                 ))}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <StatusPill>{formatBytes(activeTab.sizeBytes)}</StatusPill>
                 {activeTab.truncated ? (
-                  <StatusPill tone="warning">内容较大，仅加载前 1 MB</StatusPill>
+                  <StatusPill tone="warning">内容较大，仅加载前 1 MB，不支持编辑</StatusPill>
                 ) : null}
                 {dirtyTabs.length > 0 ? (
                   <StatusPill tone="warning">{dirtyTabs.length} 个条目待保存</StatusPill>
@@ -512,7 +532,8 @@ export function JarInspectorDialog({
                     variant="secondary"
                     size="sm"
                     className="h-7 gap-1.5"
-                    disabled={!activeTab.content && activeTab.content !== ''}
+                    title={activeTab.truncated ? '条目超过 1 MB，不支持在线编辑' : undefined}
+                    disabled={!isJarEntryEditable(activeTab)}
                     onClick={startEdit}
                   >
                     <Pencil className="size-3.5" />

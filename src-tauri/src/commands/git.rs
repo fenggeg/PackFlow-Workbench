@@ -3,6 +3,7 @@ use crate::models::git::{
     GitBranch, GitCommit, GitPullResult, GitRepositoryStatus, GitSwitchBranchResult,
 };
 use crate::services::{app_logger, blocking};
+use crate::services::job_object::JobObject;
 use crate::services::process_utils::CREATE_NO_WINDOW;
 use encoding_rs::GBK;
 use std::os::windows::process::CommandExt;
@@ -177,10 +178,32 @@ fn pull_git_updates_sync(root_path: &str) -> AppResult<GitPullResult> {
     )?
     .ok_or_else(|| to_user_error("当前分支没有配置上游分支，无法拉取远端更新。"))?;
 
+    // 先 fetch 再判断领先/落后：fetch 之前本地 remote-tracking 引用可能是旧数据，
+    // 提前判断会把远端刚推送的新提交误报成「已同步」。
+    // 只拉取当前上游分支且不带 tags，减少慢链路下的网络量；
+    // 显式 refspec 确保对应的远端跟踪引用被更新（供 merge --ff-only 使用）。
+    let (remote, remote_branch) = split_upstream(&upstream);
+    let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
+    let fetch = run_git_with_timeout(
+        root_path,
+        &["fetch", "--no-tags", remote, &refspec],
+        GIT_NETWORK_TIMEOUT,
+    )?;
+    if !fetch.success {
+        return Err(to_user_error(format!(
+            "获取远端更新失败，本地代码未受影响。\n{}",
+            fetch.combined_output()
+        )));
+    }
+
     // 分叉预检：本地领先时快进不可行，提前终止可避免无效的贮藏/恢复往返
     let (ahead_count, behind_count) = git_ahead_behind(root_path)?;
     if behind_count == 0 {
-        return Err(to_user_error("当前分支已与远端同步，无需拉取。"));
+        return Err(to_user_error(if ahead_count > 0 {
+            format!("本地分支领先远端 {} 个提交，无需拉取。", ahead_count)
+        } else {
+            "当前分支已与远端同步，无需拉取。".to_string()
+        }));
     }
     if ahead_count > 0 {
         return Err(to_user_error(format!(
@@ -212,36 +235,6 @@ fn pull_git_updates_sync(root_path: &str) -> AppResult<GitPullResult> {
         optional_git_output(root_path, &["rev-parse", "-q", "--verify", "refs/stash"])?;
     // Some(sha) 表示本次确实新建了贮藏条目；None 表示工作区本来就没有可贮藏改动
     let auto_stash = stash_after.filter(|after| stash_before.as_deref() != Some(after.as_str()));
-
-    // 仅拉取当前上游分支且不带 tags，减少慢链路下的网络量；
-    // 显式 refspec 确保对应的远端跟踪引用被更新（供 merge --ff-only 使用）
-    let (remote, remote_branch) = split_upstream(&upstream);
-    let refspec = format!("+refs/heads/{remote_branch}:refs/remotes/{remote}/{remote_branch}");
-    let fetch = run_git_with_timeout(
-        root_path,
-        &["fetch", "--no-tags", remote, &refspec],
-        GIT_NETWORK_TIMEOUT,
-    )?;
-    if !fetch.success {
-        let fetch_output = fetch.combined_output();
-        // 贮藏恢复只在本次真的创建了条目时进行，避免对空栈 pop 而弹错对象
-        return Err(match restore_auto_stash(root_path, auto_stash.as_deref()) {
-            StashRestore::Restored => to_user_error(format!(
-                "获取远端更新失败，本地改动已自动恢复，本地代码未受影响。\n{}",
-                fetch_output
-            )),
-            StashRestore::Conflict(detail) => to_user_error(format!(
-                "获取远端更新失败，且自动恢复本地改动时出现冲突：改动已恢复到工作区（带冲突标记），备份仍保留在 Git 贮藏中。请在代码编辑器中处理后再拉取。\n{}\n获取失败原因：{}",
-                detail, fetch_output
-            )),
-            StashRestore::Failed(detail) => to_user_error(format!(
-                "获取远端更新失败，且自动恢复贮藏的本地改动失败。{}\n{}\n获取失败原因：{}",
-                stash_recovery_hint(),
-                detail,
-                fetch_output
-            )),
-        });
-    }
 
     // 快进合并远端更新；失败时 HEAD 未移动，工作区保持干净
     let merge = run_git(root_path, &["merge", "--ff-only", "@{u}"])?;
@@ -668,54 +661,6 @@ impl GitCommandOutput {
     }
 }
 
-/// Git 子进程的 Job 句柄守卫：句柄关闭时（KILL_ON_JOB_CLOSE）整树终止。
-/// git 的 git-remote-https、凭据管理器等子进程随主进程一并终止，
-/// 避免超时只杀 git.exe 主进程后残留孤儿进程。
-struct GitJobGuard {
-    handle: std::os::windows::io::OwnedHandle,
-}
-
-/// 创建 KILL_ON_JOB_CLOSE 作业并把 git 子进程挂入；
-/// 失败时返回 None（如系统资源限制），超时兜底退化为仅终止主进程。
-fn attach_child_to_job(child: &std::process::Child) -> Option<GitJobGuard> {
-    use std::mem::size_of;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        SetInformationJobObject,
-    };
-
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return None;
-        }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let ok = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        );
-        if ok == 0 {
-            CloseHandle(job);
-            return None;
-        }
-        let guard = GitJobGuard {
-            handle: OwnedHandle::from_raw_handle(job as HANDLE),
-        };
-        // 进程可能已退出或被其他 Job 托管，失败时忽略（兜底仅杀主进程）
-        let _ = AssignProcessToJobObject(
-            guard.handle.as_raw_handle() as HANDLE,
-            child.as_raw_handle() as HANDLE,
-        );
-        Some(guard)
-    }
-}
-
 fn run_git(root_path: &str, args: &[&str]) -> AppResult<GitCommandOutput> {
     run_git_with_timeout(root_path, args, GIT_COMMAND_TIMEOUT)
 }
@@ -744,8 +689,9 @@ fn run_git_with_timeout(
         .spawn()
         .map_err(|error| to_user_error(format!("无法执行 Git 命令：{}", error)))?;
     // git 远程操作会派生子进程（git-remote-https、凭据管理器等），
-    // 挂入 KILL_ON_JOB_CLOSE 的作业，超时终止时整树回收，避免残留孤儿进程
-    let job_guard = attach_child_to_job(&child);
+    // 挂入 KILL_ON_JOB_CLOSE 的作业，超时终止时整树回收，避免残留孤儿进程。
+    // attach_child 只有在创建与分配都成功时才返回 Some，分配失败不会误报已托管。
+    let job_guard = JobObject::attach_child(&child);
     let mut stdout = child
         .stdout
         .take()

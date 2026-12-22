@@ -15,6 +15,7 @@ import {useAppStore} from '@/store/useAppStore'
 import {useDependencyStore} from '@/store/useDependencyStore'
 import {describeError, notifyError, notifyInfo, notifySuccess} from '@/store/useFeedbackStore'
 import type {DependencyConflict, ModuleConflictResult} from '@/types/domain'
+import {copyText} from '@/utils/clipboard'
 import {downloadTextFile, timestampSuffix} from '@/utils/download'
 
 function ConflictRow({
@@ -70,7 +71,7 @@ function ExclusionPreviewModal({
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(code)
+      await copyText(code)
       setCopied(true)
       notifySuccess('已复制排除代码')
       setTimeout(() => setCopied(false), 2000)

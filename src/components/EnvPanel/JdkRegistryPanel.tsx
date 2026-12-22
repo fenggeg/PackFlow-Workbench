@@ -11,6 +11,7 @@ import {
 import {StatusPill} from '@/components/ui/status-pill'
 import {selectLocalDirectory} from '@/services/tauri-api'
 import {useEnvironmentStore} from '@/store/useEnvironmentStore'
+import {describeError, notifyError} from '@/store/useFeedbackStore'
 import {useJdkRegistryStore} from '@/store/useJdkRegistryStore'
 
 interface JdkRegistryPanelProps {
@@ -29,9 +30,13 @@ export function JdkRegistryPanel({onSelect}: JdkRegistryPanelProps) {
   const currentJdkPath = environment?.javaHome
 
   const handleAddJdk = async () => {
-    const selected = await selectLocalDirectory('选择 JDK 安装目录')
-    if (selected) {
-      await addJdkToRegistry(selected)
+    try {
+      const selected = await selectLocalDirectory('选择 JDK 安装目录')
+      if (selected) {
+        await addJdkToRegistry(selected)
+      }
+    } catch (error) {
+      notifyError('选择 JDK 目录失败', describeError(error))
     }
   }
 
@@ -121,8 +126,11 @@ export function JdkRegistryPanel({onSelect}: JdkRegistryPanelProps) {
             <Button
               variant="destructive"
               onClick={() => {
-                if (removeTarget) void removeJdkFromRegistry(removeTarget.id)
-                setRemoveTarget(null)
+                if (!removeTarget) return
+                const targetId = removeTarget.id
+                void removeJdkFromRegistry(targetId).then((removed) => {
+                  if (removed) setRemoveTarget(null)
+                })
               }}
             >
               移除

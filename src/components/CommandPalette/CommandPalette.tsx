@@ -56,7 +56,7 @@ export function CommandPalette({
           void (running ? cancelBuild() : startBuild())
         },
       },
-      {id: 'refresh-env', label: '刷新环境检测', hint: '重新识别 JDK / Maven', run: () => void refreshEnvironment()},
+      {id: 'refresh-env', label: '刷新环境检测', hint: '重新识别 JDK / Maven', run: () => void refreshEnvironment(useAppStore.getState().project?.rootPath)},
       {id: 'scan-jdk', label: '扫描系统 JDK', run: () => void scanSystemJdks()},
       {id: 'theme-light', label: '切换到浅色主题', run: () => setMode('light')},
       {id: 'theme-dark', label: '切换到深色主题', run: () => setMode('dark')},

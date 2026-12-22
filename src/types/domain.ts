@@ -314,6 +314,8 @@ export interface BuildLogEvent {
   buildId: string
   stream: 'stdout' | 'stderr' | 'system'
   line: string
+  /** 前端写入 store 时分配的单调序号，供日志列表使用稳定 key，避免窗口滑动时整列重挂载 */
+  id?: number
 }
 
 export interface BuildFinishedEvent {

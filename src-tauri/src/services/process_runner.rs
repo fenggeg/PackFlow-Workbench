@@ -1,14 +1,13 @@
 use crate::error::{to_user_error, AppResult};
 use crate::models::build::{BuildFinishedEvent, BuildLogEvent, StartBuildPayload};
 use crate::services::app_logger;
-use crate::services::process_utils::CREATE_NO_WINDOW;
+use crate::services::process_utils::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 use encoding_rs::GBK;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -21,6 +20,7 @@ use windows_sys::Win32::System::JobObjects::{
     SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
 pub const DEFAULT_MAX_CONCURRENT_BUILDS: usize = 2;
 
@@ -200,9 +200,14 @@ pub fn start_build(
 
     let mut command = Command::new("cmd");
     command
-        .args(["/C", payload.command.as_str()])
+        // 必须用 raw_arg 传完整命令行：std 的 args 会按 CRT 规则转义引号，
+        // 而 cmd.exe 不认反斜杠转义，含引号的命令会在 /C 解析时被撕碎。
+        // /S 配合外层双引号让 cmd 精确去掉最外层引号并保留命令内所有引号。
+        .raw_arg(format!("/S /C \"{}\"", payload.command))
         .current_dir(&payload.project_root)
-        .creation_flags(CREATE_NO_WINDOW)
+        // 先以挂起态创建：加入 Job 后再恢复运行，保证 cmd 派生的 mvn/java
+        // 全部落在同一个 Job 内，避免「先派生后入 Job」的竞态留下孤儿进程
+        .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -246,6 +251,26 @@ pub fn start_build(
             None
         }
     };
+    // 恢复挂起的主线程：必须在加入 Job 之后执行，否则子进程会先于 Job 分配跑起来
+    if let Err(error) = resume_process(child.as_raw_handle() as HANDLE) {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(handle) = job_handle {
+            close_handle(handle);
+        }
+        app_logger::log_error(
+            &app,
+            "build.resume.failed",
+            format!("build_id={}, pid={}, error={}", build_id, pid, error),
+        );
+        app_logger::append_build_line(
+            &build_log_path,
+            "system",
+            format!("无法恢复构建进程运行：{}", error),
+        );
+        release_reservation(&state);
+        return Err(to_user_error(format!("无法恢复构建进程运行：{}", error)));
+    }
     app_logger::log_info(
         &app,
         "build.spawn.success",
@@ -695,6 +720,34 @@ fn assign_process_to_job(job_handle: HANDLE, process_handle: HANDLE) -> Result<(
     Ok(())
 }
 
+/// 恢复以 `CREATE_SUSPENDED` 启动的进程。
+/// `std` 不暴露主线程句柄，这里通过 ntdll 的 `NtResumeProcess` 恢复进程内全部线程。
+fn resume_process(process_handle: HANDLE) -> Result<(), String> {
+    let module_name: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    let symbol_name = b"NtResumeProcess\0";
+    unsafe {
+        let module = GetModuleHandleW(module_name.as_ptr());
+        if module.is_null() {
+            return Err(format!(
+                "无法获取 ntdll.dll 模块句柄：{}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let Some(address) = GetProcAddress(module, symbol_name.as_ptr()) else {
+            return Err("ntdll.dll 中未找到 NtResumeProcess".to_string());
+        };
+        let resume: unsafe extern "system" fn(HANDLE) -> i32 = std::mem::transmute(address);
+        let status = resume(process_handle);
+        if status < 0 {
+            return Err(format!(
+                "NtResumeProcess 失败（NTSTATUS=0x{:08X}）",
+                status as u32
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn terminate_job(job_handle: HANDLE) -> Result<String, String> {
     unsafe {
         let success = TerminateJobObject(job_handle, 1);
@@ -863,6 +916,28 @@ fn is_process_not_found(output: &str) -> bool {
         || output.contains("找不到")
 }
 
+/// 无换行超长输出（如 \r 进度刷新）的切分上限：避免单行在内存中无限累积
+const MAX_LOG_LINE_BYTES: usize = 16 * 1024;
+
+fn push_build_log_line(
+    window: &Window,
+    build_id: &str,
+    stream: &str,
+    log_path: &Path,
+    bytes: &[u8],
+) {
+    let line = decode_log_line(bytes);
+    app_logger::append_build_line(log_path, stream, &line);
+    let _ = window.emit(
+        "build-log",
+        BuildLogEvent {
+            build_id: build_id.to_string(),
+            stream: stream.to_string(),
+            line,
+        },
+    );
+}
+
 fn emit_reader<R: std::io::Read + Send + 'static>(
     window: Window,
     build_id: String,
@@ -871,42 +946,57 @@ fn emit_reader<R: std::io::Read + Send + 'static>(
     log_path: PathBuf,
 ) {
     let stream = stream.to_string();
-    let mut reader = BufReader::new(reader);
-    let mut buffer = Vec::new();
+    let mut reader = reader;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut last_was_cr = false;
 
     loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer) {
+        match reader.read(&mut chunk) {
             Ok(0) => break,
-            Ok(_) => {
-                let line = decode_log_line(&buffer);
-                app_logger::append_build_line(&log_path, &stream, &line);
-                let _ = window.emit(
-                    "build-log",
-                    BuildLogEvent {
-                        build_id: build_id.clone(),
-                        stream: stream.clone(),
-                        line,
-                    },
-                );
+            Ok(n) => {
+                let mut segment_start = 0;
+                for index in 0..n {
+                    let byte = chunk[index];
+                    if byte == b'\n' && last_was_cr {
+                        // CRLF：前一个 \r 已切行，跳过紧随其后的 \n 避免多出空行
+                        last_was_cr = false;
+                        segment_start = index + 1;
+                        continue;
+                    }
+                    last_was_cr = false;
+                    if byte == b'\n' || byte == b'\r' {
+                        pending.extend_from_slice(&chunk[segment_start..index]);
+                        segment_start = index + 1;
+                        push_build_log_line(&window, &build_id, &stream, &log_path, &pending);
+                        pending.clear();
+                        last_was_cr = byte == b'\r';
+                    }
+                }
+                pending.extend_from_slice(&chunk[segment_start..n]);
+                // 没有换行的超长输出按上限主动切分，避免内存无界增长
+                while pending.len() >= MAX_LOG_LINE_BYTES {
+                    let line: Vec<u8> = pending.drain(..MAX_LOG_LINE_BYTES).collect();
+                    push_build_log_line(&window, &build_id, &stream, &log_path, &line);
+                }
             }
             Err(error) => {
-                app_logger::append_build_line(
-                    &log_path,
-                    "system",
-                    format!("读取日志失败：{}", error),
-                );
+                let message = format!("读取日志失败：{}", error);
+                app_logger::append_build_line(&log_path, "system", &message);
                 let _ = window.emit(
                     "build-log",
                     BuildLogEvent {
                         build_id: build_id.clone(),
                         stream: "system".to_string(),
-                        line: format!("读取日志失败：{}", error),
+                        line: message,
                     },
                 );
                 break;
             }
         }
+    }
+    if !pending.is_empty() {
+        push_build_log_line(&window, &build_id, &stream, &log_path, &pending);
     }
 }
 
@@ -925,5 +1015,28 @@ fn decode_log_line(bytes: &[u8]) -> String {
             let (decoded, _, _) = GBK.decode(line);
             decoded.into_owned()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suspended_child_is_assigned_to_job_then_resumed() {
+        let mut command = Command::new("cmd");
+        command
+            .args(["/C", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        let mut child = command.spawn().expect("spawn suspended cmd");
+        let job = create_kill_on_close_job().expect("create job object");
+        assign_process_to_job(job, child.as_raw_handle() as HANDLE).expect("assign to job");
+        resume_process(child.as_raw_handle() as HANDLE).expect("resume suspended process");
+        let status = child.wait().expect("wait child");
+        assert!(status.success());
+        close_handle(job);
     }
 }

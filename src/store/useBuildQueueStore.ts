@@ -130,21 +130,39 @@ export const useBuildQueueStore = create<BuildQueueState>((set, get) => ({
       // 应用队列项的参数与模块选择后复用既有 startBuild 流程
       useAppStore.setState({buildOptions: next.options})
       useAppStore.getState().setSelectedModules(next.moduleIds)
-      await useAppStore.getState().startBuild()
+      const started = await useAppStore.getState().startBuild()
 
-      if (useBuildSessionStore.getState().phase !== 'running') {
-        // 预检未通过或被拦截：标记失败并继续下一项，避免队列卡死
+      if (!started) {
+        // 预检未通过或被拦截：标记失败，待释放调度锁后继续下一项，避免队列卡死
         set((current) => ({
           items: current.items.map((item) =>
-            item.id === next.id ? {...item, status: 'failed'} : item,
+            item.id === next.id && item.status === 'running'
+              ? {...item, status: 'failed'}
+              : item,
           ),
-          running: false,
         }))
-        void get().runNext()
-        return
+      } else {
+        const session = useBuildSessionStore.getState()
+        // 构建极快结束时 build-finished 可能早于 startBuild 返回：订阅已负责结算该项；
+        // 这里兜底处理「仍未结算且会话已不忙」的情况，按会话最终状态结算
+        if (!session.isBusy()) {
+          set((current) => ({
+            items: current.items.map((item) =>
+              item.id === next.id && item.status === 'running'
+                ? {...item, status: mapStatus(session.status), durationMs: session.durationMs}
+                : item,
+            ),
+          }))
+        }
       }
     } finally {
       set({running: false})
+    }
+
+    // 必须在释放调度锁之后再决定是否继续：否则内层 runNext 被守卫挡掉后，
+    // 外层 finally 又会把锁清掉，导致同一时刻并发启动多个队列项
+    if (!useBuildSessionStore.getState().isBusy()) {
+      void get().runNext()
     }
   },
 }))

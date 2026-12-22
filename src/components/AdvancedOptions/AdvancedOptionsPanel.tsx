@@ -10,6 +10,7 @@ const clamp = (value: number, min: number, max: number) =>
 
 export function AdvancedOptionsPanel() {
   const buildOptions = useAppStore((state) => state.buildOptions)
+  const projectRoot = useAppStore((state) => state.project?.rootPath)
   const setBuildOption = useAppStore((state) => state.setBuildOption)
   const setThreadCount = useAppStore((state) => state.setThreadCount)
   const environmentSettings = useEnvironmentStore((state) => state.environmentSettings)
@@ -56,9 +57,8 @@ export function AdvancedOptionsPanel() {
     const value = clamp(parsed, 1, 8)
     setSaving(true)
     try {
-      await updateEnvironment({...environmentSettings, maxConcurrentBuilds: value})
-    } catch (error) {
-      notifyError('保存失败', error instanceof Error ? error.message : String(error))
+      // 失败由环境 store 统一提示
+      await updateEnvironment({...environmentSettings, maxConcurrentBuilds: value}, projectRoot)
     } finally {
       setSaving(false)
     }

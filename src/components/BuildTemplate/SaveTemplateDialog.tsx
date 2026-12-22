@@ -43,9 +43,11 @@ export function SaveTemplateDialog({
     if (!trimmed || saving) return
     setSaving(true)
     try {
-      await saveTemplate(trimmed)
-      setName('')
-      onOpenChange(false)
+      const saved = await saveTemplate(trimmed)
+      if (saved) {
+        setName('')
+        onOpenChange(false)
+      }
     } finally {
       setSaving(false)
     }

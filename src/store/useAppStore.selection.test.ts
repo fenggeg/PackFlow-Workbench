@@ -67,4 +67,14 @@ describe('useAppStore 模块选择', () => {
     expect(state.selectedModules).toEqual([])
     expect(state.buildOptions.selectedModulePath).toBe('')
   })
+
+  it('修改模块选择会清空过期的构建前检查结果', () => {
+    useAppStore.setState({preflight: {ok: true, checks: []}})
+    useAppStore.getState().setSelectedModules(['child-1'])
+    expect(useAppStore.getState().preflight).toBeUndefined()
+
+    useAppStore.setState({preflight: {ok: true, checks: []}})
+    useAppStore.getState().selectAllProject()
+    expect(useAppStore.getState().preflight).toBeUndefined()
+  })
 })

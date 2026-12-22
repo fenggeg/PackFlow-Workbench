@@ -141,12 +141,6 @@ export const api = {
   removeSavedProjectPath: (rootPath: string) =>
     invoke<EnvironmentSettings>('remove_saved_project_path', { rootPath }),
 
-  bindProjectProfile: (projectPath: string, profileId: string) =>
-    invoke<void>('bind_project_profile', { projectPath, profileId }),
-
-  unbindProjectProfile: (projectPath: string) =>
-    invoke<void>('unbind_project_profile', { projectPath }),
-
   buildCommandPreview: (payload: BuildCommandPayload) =>
     invoke<string>('build_command_preview', { payload }),
 
@@ -188,9 +182,6 @@ export const api = {
       recordOnly: recordOnly ?? false,
       projectRoot,
     }),
-
-  checkFilesExist: (paths: string[]) =>
-    invoke<string[]>('check_files_exist', { paths }),
 
   /** 查看 jar / war / ear / zip 归档的条目与 MANIFEST */
   inspectJar: (path: string) => invoke<JarInspection>('inspect_jar', { path }),

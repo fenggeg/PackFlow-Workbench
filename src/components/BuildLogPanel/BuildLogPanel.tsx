@@ -20,6 +20,7 @@ import {describeError, notify, notifyError, notifyInfo, notifySuccess} from '@/s
 import {api, selectSavePath} from '@/services/tauri-api'
 import {timestampSuffix} from '@/utils/download'
 import type {BuildStatus} from '@/types/domain'
+import {copyText} from '@/utils/clipboard'
 import {classifyBuildLogEvent, classifyLogLine, diagnosisCategoryText} from '@/utils/format'
 
 type LogFilter = 'all' | 'error' | 'warn' | 'success'
@@ -60,6 +61,10 @@ export function BuildLogPanel({fill = false, onExpand}: {fill?: boolean; onExpan
   const setAutoScroll = usePreferencesStore((state) => state.setLogAutoScroll)
 
   const currentLogCount = logs.length
+  // 自动跟随不能依赖 logs.length：达到 5000 行上限后长度不再变化，滚动会停止。
+  // 使用最新日志事件的单调 id 作为信号，每次追加都会触发。
+  const lastLogEvent = logs.length > 0 ? logs[logs.length - 1] : undefined
+  const logSignal = logs.length === 0 ? 0 : (lastLogEvent?.id ?? logs.length)
 
   const scrollToBottom = () => {
     if (panelRef.current) panelRef.current.scrollTop = panelRef.current.scrollHeight
@@ -67,7 +72,7 @@ export function BuildLogPanel({fill = false, onExpand}: {fill?: boolean; onExpan
 
   useEffect(() => {
     if (autoScroll) scrollToBottom()
-  }, [autoScroll, currentLogCount, setAutoScroll])
+  }, [autoScroll, logSignal, setAutoScroll])
 
   // 诊断结果「定位错误」：滚动到首个匹配的日志行并短暂高亮。
   // 定位时必须关闭自动跟随，否则会被后续日志立刻拉回底部。
@@ -112,7 +117,8 @@ export function BuildLogPanel({fill = false, onExpand}: {fill?: boolean; onExpan
       logs.filter((event) => {
         if (logFilter !== 'all' && classifyBuildLogEvent(event) !== logFilter) return false
         if (keywordValue) {
-          if (regexInvalid) return false
+          // 正则非法时暂停按关键词过滤，保留全部日志（与提示文案一致）
+          if (regexInvalid) return true
           if (regexMatcher) {
             if (!regexMatcher.test(event.line)) return false
           } else if (!event.line.toLowerCase().includes(keywordValue.toLowerCase())) {
@@ -128,10 +134,14 @@ export function BuildLogPanel({fill = false, onExpand}: {fill?: boolean; onExpan
     () => visibleBuildLogs.map((event) => event.line),
     [visibleBuildLogs],
   )
+  const visibleBuildLogKeys = useMemo(
+    () => visibleBuildLogs.map((event, index) => event.id ?? `${event.buildId}-${index}`),
+    [visibleBuildLogs],
+  )
 
   const writeClipboard = async (text: string, successMessage: string) => {
     try {
-      await navigator.clipboard?.writeText(text)
+      await copyText(text)
       notifySuccess(successMessage)
     } catch (error) {
       notifyError('复制日志失败', describeError(error))
@@ -157,11 +167,11 @@ export function BuildLogPanel({fill = false, onExpand}: {fill?: boolean; onExpan
   const downloadLogs = async () => {
     const text = logs.map((event) => event.line).join('\n')
     if (!text) return
-    // 原生保存对话框：用户自选位置，保存后在哪一目了然；
-    // 之前用浏览器式 blob 下载，桌面壳里落点不可控也找不到文件
-    const target = await selectSavePath('导出构建日志', `build-log-${timestampSuffix()}.txt`)
-    if (!target) return
     try {
+      // 原生保存对话框：用户自选位置，保存后在哪一目了然；
+      // 之前用浏览器式 blob 下载，桌面壳里落点不可控也找不到文件
+      const target = await selectSavePath('导出构建日志', `build-log-${timestampSuffix()}.txt`)
+      if (!target) return
       await api.exportDiagnostics(target, text)
       // 长路径需要更长的阅读时间
       notify({tone: 'success', title: '日志已导出', description: `保存位置：${target}`, duration: 8000})
@@ -186,7 +196,7 @@ export function BuildLogPanel({fill = false, onExpand}: {fill?: boolean; onExpan
       ...diagnosis.keywordLines.map((item) => `> ${item}`),
     ].join('\n')
     try {
-      await navigator.clipboard?.writeText(content)
+      await copyText(content)
       notifySuccess('已复制诊断结果')
     } catch (error) {
       notifyError('复制诊断失败', describeError(error))
@@ -361,6 +371,7 @@ export function BuildLogPanel({fill = false, onExpand}: {fill?: boolean; onExpan
             <LogConsole
               ref={panelRef}
               lines={visibleBuildLogLines}
+              lineKeys={visibleBuildLogKeys}
               classifyLine={classifyLogLine}
               emptyTitle="准备开始构建"
               emptyDescription="请选择模块并点击开始打包。"

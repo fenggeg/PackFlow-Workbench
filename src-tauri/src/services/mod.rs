@@ -5,6 +5,7 @@ pub mod dependency_conflict_service;
 pub mod dependency_graph_service;
 pub mod env_detector;
 pub mod jdk_scanner;
+pub mod job_object;
 pub mod pom_parser;
 pub mod process_runner;
 pub mod process_utils;
