@@ -1,6 +1,7 @@
 use crate::error::{to_user_error, AppResult};
 use crate::models::git::{
-    GitBranch, GitCommit, GitPullResult, GitRepositoryStatus, GitSwitchBranchResult,
+    GitBranch, GitBuildSnapshot, GitCommit, GitPullResult, GitRepositoryStatus,
+    GitSwitchBranchResult,
 };
 use crate::services::{app_logger, blocking};
 use crate::services::job_object::JobObject;
@@ -168,6 +169,69 @@ pub async fn list_git_commits(
         ),
     }
     result
+}
+
+#[tauri::command]
+pub async fn get_git_build_snapshot(
+    app: AppHandle,
+    root_path: String,
+) -> AppResult<GitBuildSnapshot> {
+    app_logger::log_info(
+        &app,
+        "git.snapshot.start",
+        format!("root_path={}", root_path),
+    );
+    let log_root_path = root_path.clone();
+    let result = blocking::run(move || Ok(git_build_snapshot_sync(&root_path))).await;
+    match &result {
+        Ok(snapshot) => app_logger::log_info(
+            &app,
+            "git.snapshot.done",
+            format!(
+                "root_path={}, is_repo={}, branch={}, commit={}",
+                log_root_path,
+                snapshot.is_repo,
+                snapshot.branch.as_deref().unwrap_or("<none>"),
+                snapshot.short_hash.as_deref().unwrap_or("<none>")
+            ),
+        ),
+        Err(error) => app_logger::log_warn(
+            &app,
+            "git.snapshot.failed",
+            format!("root_path={}, error={}", log_root_path, error),
+        ),
+    }
+    result
+}
+
+fn git_build_snapshot_sync(root_path: &str) -> GitBuildSnapshot {
+    let is_repo = matches!(
+        run_git(root_path, &["rev-parse", "--is-inside-work-tree"]),
+        Ok(output) if output.success && output.stdout.trim() == "true"
+    );
+    if !is_repo {
+        return GitBuildSnapshot::default();
+    }
+    let branch = optional_git_output(root_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .flatten()
+        .filter(|value| value != "HEAD");
+    let commit_hash = optional_git_output(root_path, &["rev-parse", "HEAD"])
+        .ok()
+        .flatten();
+    let short_hash = optional_git_output(root_path, &["rev-parse", "--short", "HEAD"])
+        .ok()
+        .flatten();
+    let subject = optional_git_output(root_path, &["log", "-1", "--pretty=%s"])
+        .ok()
+        .flatten();
+    GitBuildSnapshot {
+        is_repo: true,
+        branch,
+        commit_hash,
+        short_hash,
+        subject,
+    }
 }
 
 fn pull_git_updates_sync(root_path: &str) -> AppResult<GitPullResult> {

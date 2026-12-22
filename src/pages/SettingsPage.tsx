@@ -2,13 +2,24 @@ import {Check, RotateCcw} from 'lucide-react'
 import {useState} from 'react'
 import {Button} from '@/components/ui/button'
 import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
+import {Input} from '@/components/ui/input'
 import {PageHeader} from '@/components/ui/page-header'
 import {NavigationSettings} from '@/components/NavigationSettings/NavigationSettings'
+import {api} from '@/services/tauri-api'
+import {useAppStore} from '@/store/useAppStore'
+import {useEnvironmentStore} from '@/store/useEnvironmentStore'
 import {usePreferencesStore} from '@/store/usePreferencesStore'
 import {useUpdateStore} from '@/store/useUpdateStore'
 import {useThemeStore, type ThemeMode} from '@/store/useThemeStore'
-import {notifySuccess} from '@/store/useFeedbackStore'
+import {describeError, notifyError, notifySuccess} from '@/store/useFeedbackStore'
+import {formatBytes} from '@/utils/buildStats'
 import {cn} from '@/lib/utils'
+
+const parseClamped = (raw: string, fallback: number, min: number, max: number) => {
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(parsed)))
+}
 
 /** 设置行：标题 + 说明 + 右侧开关，样式与导航栏设置里的开关保持一致 */
 function SwitchRow({
@@ -78,6 +89,102 @@ export function SettingsPage() {
   const checkUpdate = useUpdateStore((state) => state.checkUpdate)
   const openUpdateDialog = useUpdateStore((state) => state.openDialog)
   const [navOpen, setNavOpen] = useState(false)
+  const environmentSettings = useEnvironmentStore((state) => state.environmentSettings)
+  const updateEnvironment = useEnvironmentStore((state) => state.updateEnvironment)
+  const projectRoot = useAppStore((state) => state.project?.rootPath)
+  const [historyDraft, setHistoryDraft] = useState<string | null>(null)
+  const [logRetentionDraft, setLogRetentionDraft] = useState<string | null>(null)
+  const [buildLogLimitDraft, setBuildLogLimitDraft] = useState<string | null>(null)
+  const [artifactRetentionDraft, setArtifactRetentionDraft] = useState<string | null>(null)
+  const [cleanupBusy, setCleanupBusy] = useState(false)
+
+  const historyLimit = environmentSettings?.historyLimit ?? 100
+  const logRetentionDays = environmentSettings?.logRetentionDays ?? 30
+  const buildLogLimit = environmentSettings?.buildLogLimit ?? 200
+  const artifactRetentionDays = environmentSettings?.artifactRetentionDays ?? 30
+
+  const saveRetentionSettings = async () => {
+    const base = environmentSettings ?? {profiles: []}
+    const saved = await updateEnvironment(
+      {
+        ...base,
+        profiles: base.profiles ?? [],
+        historyLimit: parseClamped(historyDraft ?? String(historyLimit), historyLimit, 10, 1000),
+        logRetentionDays: parseClamped(
+          logRetentionDraft ?? String(logRetentionDays),
+          logRetentionDays,
+          1,
+          3650,
+        ),
+        buildLogLimit: parseClamped(
+          buildLogLimitDraft ?? String(buildLogLimit),
+          buildLogLimit,
+          10,
+          2000,
+        ),
+        artifactRetentionDays: parseClamped(
+          artifactRetentionDraft ?? String(artifactRetentionDays),
+          artifactRetentionDays,
+          1,
+          3650,
+        ),
+      },
+      projectRoot,
+    )
+    if (!saved) return
+    setHistoryDraft(null)
+    setLogRetentionDraft(null)
+    setBuildLogLimitDraft(null)
+    setArtifactRetentionDraft(null)
+    notifySuccess('清理策略已保存')
+  }
+
+  const cleanupArtifacts = async () => {
+    if (!projectRoot || cleanupBusy) return
+    setCleanupBusy(true)
+    try {
+      const days = parseClamped(
+        artifactRetentionDraft ?? String(artifactRetentionDays),
+        artifactRetentionDays,
+        1,
+        3650,
+      )
+      const result = await api.cleanupOldArtifacts(projectRoot, days)
+      notifySuccess(
+        '旧产物清理完成',
+        `删除 ${result.removedCount} 个文件，释放 ${formatBytes(result.freedBytes)}`,
+      )
+    } catch (error) {
+      notifyError('清理旧产物失败', describeError(error))
+    } finally {
+      setCleanupBusy(false)
+    }
+  }
+
+  const cleanupLogs = async () => {
+    if (cleanupBusy) return
+    setCleanupBusy(true)
+    try {
+      const days = parseClamped(
+        logRetentionDraft ?? String(logRetentionDays),
+        logRetentionDays,
+        1,
+        3650,
+      )
+      const limit = parseClamped(
+        buildLogLimitDraft ?? String(buildLogLimit),
+        buildLogLimit,
+        10,
+        2000,
+      )
+      const removed = await api.cleanupLogs(days, limit)
+      notifySuccess('日志清理完成', `删除 ${removed} 个日志文件`)
+    } catch (error) {
+      notifyError('清理日志失败', describeError(error))
+    } finally {
+      setCleanupBusy(false)
+    }
+  }
 
   return (
     <section className="mx-auto w-full max-w-[1180px] p-4 lg:p-6">
@@ -230,6 +337,85 @@ export function SettingsPage() {
                 恢复默认
               </Button>
             </div>
+          </CardContent>
+        </Card>
+
+        <Card className="lg:col-span-2">
+          <CardHeader>
+            <CardTitle>数据与清理</CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="flex flex-col gap-1.5 text-[12px]">
+                <span className="font-medium text-[var(--foreground)]">历史保留条数</span>
+                <Input
+                  type="number"
+                  min={10}
+                  max={1000}
+                  value={historyDraft ?? String(historyLimit)}
+                  onChange={(event) => setHistoryDraft(event.target.value)}
+                />
+                <span className="text-[var(--muted-foreground)]">10–1000 条，下一次保存历史时生效</span>
+              </label>
+              <label className="flex flex-col gap-1.5 text-[12px]">
+                <span className="font-medium text-[var(--foreground)]">应用日志保留天数</span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={logRetentionDraft ?? String(logRetentionDays)}
+                  onChange={(event) => setLogRetentionDraft(event.target.value)}
+                />
+                <span className="text-[var(--muted-foreground)]">超过天数的 app-*.log 会被清理</span>
+              </label>
+              <label className="flex flex-col gap-1.5 text-[12px]">
+                <span className="font-medium text-[var(--foreground)]">构建日志保留数量</span>
+                <Input
+                  type="number"
+                  min={10}
+                  max={2000}
+                  value={buildLogLimitDraft ?? String(buildLogLimit)}
+                  onChange={(event) => setBuildLogLimitDraft(event.target.value)}
+                />
+                <span className="text-[var(--muted-foreground)]">10–2000 个，超出后清理最旧的构建日志</span>
+              </label>
+              <label className="flex flex-col gap-1.5 text-[12px]">
+                <span className="font-medium text-[var(--foreground)]">旧产物清理阈值（天）</span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={3650}
+                  value={artifactRetentionDraft ?? String(artifactRetentionDays)}
+                  onChange={(event) => setArtifactRetentionDraft(event.target.value)}
+                />
+                <span className="text-[var(--muted-foreground)]">用于「清理当前项目旧产物」</span>
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button variant="primary" size="sm" onClick={() => void saveRetentionSettings()}>
+                保存清理策略
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={cleanupBusy || !projectRoot}
+                title={projectRoot ? projectRoot : '请先选择项目'}
+                onClick={() => void cleanupArtifacts()}
+              >
+                清理当前项目旧产物
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={cleanupBusy}
+                onClick={() => void cleanupLogs()}
+              >
+                立即清理过期日志
+              </Button>
+            </div>
+            <span className="text-[12px] text-[var(--muted-foreground)]">
+              旧产物清理仅处理当前项目 target 目录下、超过阈值的 jar/war/zip/ear 等构建产物；日志清理同时作用于应用日志与构建日志。
+            </span>
           </CardContent>
         </Card>
       </div>

@@ -1,4 +1,4 @@
-import {Copy, FolderOpen, RefreshCw} from 'lucide-react'
+import {Copy, FolderOpen, RefreshCw, RotateCcw} from 'lucide-react'
 import {useMemo} from 'react'
 import {Button} from '@/components/ui/button'
 import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
@@ -21,10 +21,12 @@ export function BuildNextActionsContent() {
   const buildStatus = useBuildSessionStore((state) => state.status)
   const artifacts = useAppStore((state) => state.artifacts)
   const diagnosis = useAppStore((state) => state.diagnosis)
+  const failedModules = useAppStore((state) => state.failedModules)
   const history = useAppStore((state) => state.history)
   const projectRoot = useAppStore((state) => state.buildOptions.projectRoot)
   const modulePath = useAppStore((state) => state.buildOptions.selectedModulePath)
   const startBuild = useAppStore((state) => state.startBuild)
+  const retryFailedModules = useAppStore((state) => state.retryFailedModules)
   const setActivePage = useNavigationStore((state) => state.setActivePage)
   const openInspector = useNavigationStore((state) => state.openInspector)
   const progressPercent = useBuildProgressStore((state) => state.snapshot.percent)
@@ -67,6 +69,18 @@ export function BuildNextActionsContent() {
           <Button variant="secondary" size="sm" onClick={() => openInspector('diagnosis')}>
             查看诊断与日志
           </Button>
+          {buildStatus === 'FAILED' && failedModules.length > 0 ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="gap-1.5"
+              title={failedModules.map((path) => path || '根项目').join('、')}
+              onClick={() => void retryFailedModules()}
+            >
+              <RotateCcw />
+              仅重试失败模块（{failedModules.length}）
+            </Button>
+          ) : null}
           <Button variant="primary" size="sm" className="gap-1.5" onClick={() => void startBuild()}>
             <RefreshCw />
             重新构建

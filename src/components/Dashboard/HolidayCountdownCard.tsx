@@ -4,7 +4,11 @@ import {Button} from '@/components/ui/button'
 import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
 import {MonoText} from '@/components/ui/mono-text'
 import {StatusPill} from '@/components/ui/status-pill'
-import {fetchHolidays, type HolidayItem} from '@/services/holidayService'
+import {
+  fetchHolidaySchedule,
+  upcomingHolidays,
+  type HolidayItem,
+} from '@/services/holidayService'
 
 const REFRESH_INTERVAL_MS = 60 * 60 * 1000
 
@@ -32,7 +36,8 @@ export function HolidayCountdownCard() {
     setLoading(true)
     try {
       const year = new Date().getFullYear()
-      const data = await fetchHolidays(year)
+      // 同时取当年与次年：当年节假日已过完时仍可展示次年安排
+      const data = await fetchHolidaySchedule(year)
       setItems(data)
       setError(null)
     } catch (err) {
@@ -51,12 +56,7 @@ export function HolidayCountdownCard() {
     }
   }, [refresh])
 
-  const upcoming = useMemo(() => {
-    const today = startOfToday()
-    return items
-      .filter((item) => diffDays(today, toDate(item.date)) >= 0)
-      .sort((a, b) => a.date.localeCompare(b.date))
-  }, [items])
+  const upcoming = useMemo(() => upcomingHolidays(items, new Date()), [items])
 
   const nextHoliday = upcoming.find((item) => item.type === 'holiday')
 
@@ -90,7 +90,7 @@ export function HolidayCountdownCard() {
           </div>
         ) : upcoming.length === 0 ? (
           <div className="flex min-h-16 items-center justify-center text-[13px] text-[var(--muted-foreground)]">
-            今年暂无节假日安排
+            {items.length === 0 ? '暂无节假日安排' : '今年节假日已结束，次年安排尚未公布'}
           </div>
         ) : (
           <div className="flex flex-col gap-2">

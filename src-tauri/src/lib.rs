@@ -6,8 +6,77 @@ mod services;
 
 use repositories::storage::DatabasePool;
 use services::process_runner::BuildProcessState;
-use tauri::Listener;
-use tauri::Manager;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Emitter, Listener, Manager};
+
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
+    let stop_item = MenuItem::with_id(app, "stop", "停止当前构建", true, None::<&str>)?;
+    let logs_item = MenuItem::with_id(app, "logs", "打开日志目录", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &stop_item,
+            &logs_item,
+            &PredefinedMenuItem::separator(app)?,
+            &quit_item,
+        ],
+    )?;
+
+    let build_state = app.state::<BuildProcessState>().inner().clone();
+    let mut builder = TrayIconBuilder::with_id("packflow-tray")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, event| match event.id().as_ref() {
+            "show" => show_main_window(app),
+            "stop" => {
+                let _ = app.emit("tray-stop-build", ());
+                show_main_window(app);
+            }
+            "logs" => {
+                if let Ok(dir) = services::app_logger::logs_dir(app) {
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = commands::filesystem::open_path_in_explorer(
+                            app_handle,
+                            dir.to_string_lossy().to_string(),
+                        )
+                        .await;
+                    });
+                }
+            }
+            "quit" => {
+                build_state.terminate_all();
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    builder.build(app)?;
+    Ok(())
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -75,6 +144,10 @@ pub fn run() {
                 )?;
             }
 
+            if let Err(error) = setup_tray(app.handle()) {
+                eprintln!("Warning: failed to create tray icon: {error}");
+            }
+
             if let Some(state) = app.try_state::<BuildProcessState>() {
                 let max = repositories::settings_repo::load(app.handle())
                     .ok()
@@ -123,14 +196,17 @@ pub fn run() {
             commands::filesystem::open_path_in_explorer,
             commands::filesystem::scan_build_artifacts,
             commands::filesystem::delete_build_artifact,
+            commands::filesystem::cleanup_old_artifacts,
             commands::jar::inspect_jar,
             commands::jar::read_jar_entry,
             commands::jar::update_jar_entries,
+            commands::jar::diff_jar_archives,
             commands::jar::list_jar_backups,
             commands::jar::delete_jar_backups,
             commands::jar::restore_jar_backup,
             commands::clipboard::copy_file_to_clipboard,
             commands::git::check_git_status,
+            commands::git::get_git_build_snapshot,
             commands::git::fetch_git_updates,
             commands::git::pull_git_updates,
             commands::git::switch_git_branch,
@@ -144,6 +220,7 @@ pub fn run() {
             commands::data::export_diagnostics,
             commands::data::open_app_data_dir,
             commands::data::read_text_file,
+            commands::data::cleanup_logs,
             commands::template::list_templates,
             commands::template::save_template,
             commands::template::delete_template,

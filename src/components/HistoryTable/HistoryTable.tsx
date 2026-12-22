@@ -1,4 +1,4 @@
-import {Copy, Download, FolderOpen, Maximize2, RotateCcw, ScrollText, Trash2} from 'lucide-react'
+import {Copy, Download, FileText, FolderOpen, Maximize2, RefreshCw, RotateCcw, ScrollText, Trash2} from 'lucide-react'
 import {useMemo, useRef, useState} from 'react'
 import {Button} from '@/components/ui/button'
 import {
@@ -20,12 +20,13 @@ import {
 import {StatusPill} from '@/components/ui/status-pill'
 import {Tooltip, TooltipContent, TooltipTrigger} from '@/components/ui/tooltip'
 import {motion, slideInUp} from '@/lib/motion'
-import {api} from '@/services/tauri-api'
+import {api, selectSavePath} from '@/services/tauri-api'
 import {useBuildSessionStore} from '@/store/useBuildSessionStore'
 import {useAppStore} from '@/store/useAppStore'
 import {describeError, notifyError, notifySuccess} from '@/store/useFeedbackStore'
 import {LogConsole} from '@/components/common/LogConsole'
 import type {BuildHistoryRecord} from '@/types/domain'
+import {buildHtmlReport, buildMarkdownReport} from '@/utils/buildReport'
 import {copyText} from '@/utils/clipboard'
 import {downloadTextFile, timestampSuffix, toCsv, withBom} from '@/utils/download'
 import {classifyLogLine} from '@/utils/format'
@@ -65,6 +66,7 @@ export function HistoryTable() {
   const buildStatus = useBuildSessionStore((state) => state.status)
   const rerunHistory = useAppStore((state) => state.rerunHistory)
   const rerunHistoryNow = useAppStore((state) => state.rerunHistoryNow)
+  const retryFailedModulesFromHistory = useAppStore((state) => state.retryFailedModulesFromHistory)
   const deleteHistory = useAppStore((state) => state.deleteHistory)
   const [page, setPage] = useState(0)
   const [expanded, setExpanded] = useState(false)
@@ -73,6 +75,8 @@ export function HistoryTable() {
   const [openRecord, setOpenRecord] = useState<BuildHistoryRecord | undefined>(undefined)
   const [deleteTarget, setDeleteTarget] = useState<BuildHistoryRecord | null>(null)
   const [rerunTarget, setRerunTarget] = useState<BuildHistoryRecord | null>(null)
+  const [reportTarget, setReportTarget] = useState<BuildHistoryRecord | null>(null)
+  const [reportBusy, setReportBusy] = useState(false)
   const [rerunning, setRerunning] = useState(false)
   const [logView, setLogView] = useState<{
     record: BuildHistoryRecord
@@ -98,7 +102,10 @@ export function HistoryTable() {
       return (
         label.toLowerCase().includes(query) ||
         record.modulePath.toLowerCase().includes(query) ||
-        record.command.toLowerCase().includes(query)
+        record.command.toLowerCase().includes(query) ||
+        record.gitBranch?.toLowerCase().includes(query) ||
+        record.gitCommitShortHash?.toLowerCase().includes(query) ||
+        record.failedModules?.some((modulePath) => modulePath.toLowerCase().includes(query))
       )
     })
   }, [history, keyword, statusFilter])
@@ -127,15 +134,18 @@ export function HistoryTable() {
   /** 导出当前筛选结果为 CSV（带 BOM，Excel 直接打开不乱码） */
   const exportCsv = () => {
     const rows: Array<Array<string | number>> = [
-      ['构建时间', '结果', '项目路径', '模块', '命令', '耗时(秒)', '产物数'],
+      ['构建时间', '结果', '项目路径', '模块', 'Git 分支', 'Git 提交', '命令', '耗时(秒)', '产物数', '失败模块'],
       ...filteredHistory.map((record) => [
         new Date(record.createdAt).toLocaleString(),
         record.status,
         record.projectRoot,
         record.moduleArtifactId ?? record.modulePath ?? '全部项目',
+        record.gitBranch ?? '',
+        record.gitCommitShortHash ? `${record.gitCommitShortHash}${record.gitCommitSubject ? ` ${record.gitCommitSubject}` : ''}` : '',
         record.command,
         (record.durationMs / 1000).toFixed(1),
         record.artifacts?.length ?? 0,
+        (record.failedModules ?? []).join(';'),
       ]),
     ]
     downloadTextFile(
@@ -169,6 +179,26 @@ export function HistoryTable() {
     }
   }
 
+  const exportReport = async (record: BuildHistoryRecord, format: 'md' | 'html') => {
+    if (reportBusy) return
+    setReportBusy(true)
+    try {
+      const content = format === 'md' ? buildMarkdownReport(record) : buildHtmlReport(record)
+      const target = await selectSavePath(
+        '导出构建报告',
+        `build-report-${record.id.slice(0, 8)}.${format}`,
+      )
+      if (!target) return
+      await api.exportDiagnostics(target, content)
+      notifySuccess('构建报告已导出', target)
+      setReportTarget(null)
+    } catch (error) {
+      notifyError('导出构建报告失败', describeError(error))
+    } finally {
+      setReportBusy(false)
+    }
+  }
+
   const confirmRerun = async () => {
     if (!rerunTarget) return
     setRerunning(true)
@@ -187,19 +217,21 @@ export function HistoryTable() {
   const renderTable = () => (
     <div className="overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--card)]">
       <div className="overflow-x-auto">
-        <table className="w-full min-w-[860px] table-fixed border-collapse text-[13px]">
+        <table className="w-full min-w-[1080px] table-fixed border-collapse text-[13px]">
           <colgroup>
             <col className="w-[170px]" />
-            <col className="w-[170px]" />
-            <col className="w-[110px]" />
-            <col className="w-[90px]" />
-            <col className="w-[90px]" />
-            <col className="w-[200px]" />
+            <col className="w-[160px]" />
+            <col className="w-[160px]" />
+            <col className="w-[100px]" />
+            <col className="w-[80px]" />
+            <col className="w-[80px]" />
+            <col className="w-[240px]" />
           </colgroup>
           <thead>
             <tr className="border-b border-[var(--border)] bg-[var(--muted)] text-left text-[12px] font-medium text-[var(--muted-foreground)]">
               <th className="px-3 py-2">时间</th>
               <th className="px-3 py-2">模块</th>
+              <th className="px-3 py-2">Git</th>
               <th className="px-3 py-2">结果</th>
               <th className="px-3 py-2">耗时</th>
               <th className="px-3 py-2">产物</th>
@@ -228,6 +260,26 @@ export function HistoryTable() {
                     >
                       {moduleLabel}
                     </button>
+                  </td>
+                  <td className="px-3 py-2">
+                    {record.gitBranch || record.gitCommitShortHash ? (
+                      <div className="flex min-w-0 flex-col">
+                        <span className="truncate text-[12px]" title={record.gitBranch}>
+                          {record.gitBranch ?? '-'}
+                        </span>
+                        {record.gitCommitShortHash ? (
+                          <span
+                            className="truncate font-[family-name:var(--font-mono)] text-[11px] text-[var(--muted-foreground)]"
+                            title={record.gitCommitSubject ?? record.gitCommitHash}
+                          >
+                            {record.gitCommitShortHash}
+                            {record.gitCommitSubject ? ` ${record.gitCommitSubject}` : ''}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <span className="text-[var(--muted-foreground)]">-</span>
+                    )}
                   </td>
                   <td className="px-3 py-2">
                     <StatusPill tone={statusTone[record.status]}>{record.status}</StatusPill>
@@ -292,6 +344,37 @@ export function HistoryTable() {
                           <Button
                             variant="ghost"
                             size="iconSm"
+                            aria-label="导出构建报告"
+                            onClick={() => setReportTarget(record)}
+                          >
+                            <FileText />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent>导出构建报告（Markdown / HTML）</TooltipContent>
+                      </Tooltip>
+                      {record.status === 'FAILED' && (record.failedModules?.length ?? 0) > 0 ? (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              variant="secondary"
+                              size="iconSm"
+                              disabled={buildStatus === 'RUNNING'}
+                              aria-label="仅重试失败模块"
+                              onClick={() => void retryFailedModulesFromHistory(record)}
+                            >
+                              <RefreshCw />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            仅重试失败模块（{(record.failedModules ?? []).join('、') || '未知'}）
+                          </TooltipContent>
+                        </Tooltip>
+                      ) : null}
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            variant="ghost"
+                            size="iconSm"
                             aria-label="复制命令"
                             onClick={() => void handleCopyCommand(record)}
                           >
@@ -349,7 +432,7 @@ export function HistoryTable() {
             })}
             {pageRecords.length === 0 ? (
               <tr>
-                <td colSpan={6} className="px-3 py-8 text-center text-[var(--muted-foreground)]">
+                <td colSpan={7} className="px-3 py-8 text-center text-[var(--muted-foreground)]">
                   {history.length === 0 ? '暂无构建历史' : '没有匹配的记录'}
                 </td>
               </tr>
@@ -534,6 +617,36 @@ export function HistoryTable() {
               renderLimit={3000}
             />
           </div>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={Boolean(reportTarget)} onOpenChange={(open) => !open && !reportBusy && setReportTarget(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>导出构建报告</DialogTitle>
+          </DialogHeader>
+          <p className="m-0 px-5 py-2 text-[13px] text-[var(--muted-foreground)]">
+            报告包含构建命令、参数、环境、Git 提交、产物清单与失败诊断，可选择 Markdown 或 HTML 格式保存。
+          </p>
+          <DialogFooter>
+            <Button variant="secondary" disabled={reportBusy} onClick={() => setReportTarget(null)}>
+              取消
+            </Button>
+            <Button
+              variant="secondary"
+              disabled={reportBusy}
+              onClick={() => reportTarget && void exportReport(reportTarget, 'md')}
+            >
+              Markdown
+            </Button>
+            <Button
+              variant="primary"
+              disabled={reportBusy}
+              onClick={() => reportTarget && void exportReport(reportTarget, 'html')}
+            >
+              HTML
+            </Button>
+          </DialogFooter>
         </DialogContent>
       </Dialog>
 

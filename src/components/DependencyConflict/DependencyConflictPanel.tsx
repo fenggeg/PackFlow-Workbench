@@ -124,6 +124,9 @@ export function DependencyConflictPanel() {
   const progress = useDependencyStore((state) => state.progress)
   const result = useDependencyStore((state) => state.result)
   const error = useDependencyStore((state) => state.error)
+  const diff = useDependencyStore((state) => state.diff)
+  const baselineAvailable = useDependencyStore((state) => state.baselineAvailable)
+  const clearBaseline = useDependencyStore((state) => state.clearBaseline)
   const startScan = useDependencyStore((state) => state.startScan)
   const cancelScan = useDependencyStore((state) => state.cancelScan)
   const [previewOpen, setPreviewOpen] = useState(false)
@@ -254,6 +257,67 @@ export function DependencyConflictPanel() {
           <div className="rounded-[var(--radius)] border border-[var(--warning)] bg-[var(--warning)]/10 px-3 py-2 text-[12px] text-[var(--foreground)]">
             {result.warning}
           </div>
+        ) : null}
+
+        {result?.snapshot ? (
+          baselineAvailable && diff ? (
+            <div className="flex flex-col gap-1.5 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--muted)] px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12px] font-medium">与上次扫描对比</span>
+                <Button variant="ghost" size="sm" className="h-6" onClick={clearBaseline}>
+                  清除基线
+                </Button>
+              </div>
+              {diff.added.length + diff.removed.length + diff.upgraded.length + diff.downgraded.length === 0 ? (
+                <span className="text-[12px] text-[var(--muted-foreground)]">依赖版本无变化</span>
+              ) : (
+                <ul className="m-0 flex list-none flex-col gap-1 p-0 text-[12px]">
+                  {diff.upgraded.slice(0, 5).map((item) => (
+                    <li key={`up-${item.moduleId}-${item.groupId}-${item.artifactId}`} className="truncate">
+                      <StatusPill tone="info">升级</StatusPill>{' '}
+                      <span className="font-[family-name:var(--font-mono)]">
+                        {item.groupId}:{item.artifactId} {item.fromVersion} → {item.toVersion}
+                      </span>
+                    </li>
+                  ))}
+                  {diff.downgraded.slice(0, 5).map((item) => (
+                    <li key={`down-${item.moduleId}-${item.groupId}-${item.artifactId}`} className="truncate">
+                      <StatusPill tone="warning">降级</StatusPill>{' '}
+                      <span className="font-[family-name:var(--font-mono)]">
+                        {item.groupId}:{item.artifactId} {item.fromVersion} → {item.toVersion}
+                      </span>
+                    </li>
+                  ))}
+                  {diff.added.slice(0, 5).map((item) => (
+                    <li key={`add-${item.moduleId}-${item.groupId}-${item.artifactId}`} className="truncate">
+                      <StatusPill tone="success">新增</StatusPill>{' '}
+                      <span className="font-[family-name:var(--font-mono)]">
+                        {item.groupId}:{item.artifactId} {item.toVersion}
+                      </span>
+                    </li>
+                  ))}
+                  {diff.removed.slice(0, 5).map((item) => (
+                    <li key={`rm-${item.moduleId}-${item.groupId}-${item.artifactId}`} className="truncate">
+                      <StatusPill tone="error">移除</StatusPill>{' '}
+                      <span className="font-[family-name:var(--font-mono)]">
+                        {item.groupId}:{item.artifactId} {item.fromVersion}
+                      </span>
+                    </li>
+                  ))}
+                  {diff.upgraded.length + diff.downgraded.length + diff.added.length + diff.removed.length > 20 ? (
+                    <li className="text-[var(--muted-foreground)]">仅展示部分变化，完整结果可导出 JSON 查看。</li>
+                  ) : null}
+                </ul>
+              )}
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-2 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--muted)] px-3 py-2 text-[12px] text-[var(--muted-foreground)]">
+              <span>已保存本次依赖快照，下次扫描将自动与本次对比。</span>
+              <Button variant="ghost" size="sm" className="h-6" onClick={clearBaseline}>
+                清除基线
+              </Button>
+            </div>
+          )
         ) : null}
 
         {result && !result.hasConflicts ? (

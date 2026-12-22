@@ -76,6 +76,19 @@ export interface DependencyConflictResult {
   hasConflicts: boolean
   /** 扫描未正常完成时的说明；有值时结果可能不完整，不能当作「没有冲突」 */
   warning?: string
+  /** 本次扫描得到的依赖快照，用于与上次扫描对比 */
+  snapshot?: DependencySnapshot
+}
+
+export interface DependencySnapshotEntry {
+  moduleId: string
+  groupId: string
+  artifactId: string
+  version: string
+}
+
+export interface DependencySnapshot {
+  entries: DependencySnapshotEntry[]
 }
 
 export interface ConflictScanProgress {
@@ -121,6 +134,14 @@ export interface GitSwitchBranchResult {
   success: boolean
   output: string
   status: GitRepositoryStatus
+}
+
+export interface GitBuildSnapshot {
+  isRepo: boolean
+  branch?: string
+  commitHash?: string
+  shortHash?: string
+  subject?: string
 }
 
 export interface BuildEnvironment {
@@ -270,6 +291,30 @@ export interface JarRestoreResult {
   sizeBytes: number
 }
 
+export interface JarDiffEntry {
+  name: string
+  sizeBefore?: number
+  sizeAfter?: number
+  isText: boolean
+  contentBefore?: string
+  contentAfter?: string
+}
+
+export interface JarArchiveDiff {
+  pathA: string
+  pathB: string
+  added: JarDiffEntry[]
+  removed: JarDiffEntry[]
+  changed: JarDiffEntry[]
+  unchangedCount: number
+  truncated: boolean
+}
+
+export interface CleanupArtifactsResult {
+  removedCount: number
+  freedBytes: number
+}
+
 export interface BuildCommandPayload {
   options: BuildOptions
   environment: BuildEnvironment
@@ -342,6 +387,15 @@ export interface BuildHistoryRecord {
   artifacts?: BuildArtifact[]
   /** 构建日志文件路径，历史记录可回看完整日志 */
   logPath?: string
+  /** 构建启动时的 Git 分支与提交信息 */
+  gitBranch?: string
+  gitCommitHash?: string
+  gitCommitShortHash?: string
+  gitCommitSubject?: string
+  /** 失败时解析出的失败模块相对路径 */
+  failedModules?: string[]
+  /** 失败诊断快照 */
+  diagnosis?: BuildDiagnosis
 }
 
 export interface BuildTemplate {
@@ -375,6 +429,14 @@ export interface EnvironmentSettings {
   projectProfileBindings?: Record<string, string>
   jdkRegistry?: JdkEntry[]
   maxConcurrentBuilds?: number
+  /** 构建历史保留条数（默认 100） */
+  historyLimit?: number
+  /** 应用日志保留天数（默认 30） */
+  logRetentionDays?: number
+  /** 构建日志保留数量（默认 200） */
+  buildLogLimit?: number
+  /** 旧产物清理阈值天数（默认 30） */
+  artifactRetentionDays?: number
 }
 
 export interface JdkEntry {

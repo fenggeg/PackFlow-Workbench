@@ -5,6 +5,7 @@ import {Checkbox} from '@/components/ui/checkbox'
 import {Input} from '@/components/ui/input'
 import {Tooltip, TooltipContent, TooltipTrigger} from '@/components/ui/tooltip'
 import {useAppStore} from '@/store/useAppStore'
+import {EXTRA_ARG_PRESETS, PROFILE_PRESETS, togglePresetValue} from '@/utils/buildPresets'
 import {splitArgs} from '@/utils/format'
 
 /** Profiles 支持逗号或空格分隔；单独拆分避免逗号被当成 profile 名称的一部分 */
@@ -66,6 +67,13 @@ const goalOptions = [
   {label: '安装到本地仓库 install', value: 'install'},
   {label: '校验 verify', value: 'verify'},
 ]
+
+const presetChipClass = (active: boolean) =>
+  `inline-flex h-6 cursor-pointer items-center rounded-full border px-2 text-[11px] transition-colors ${
+    active
+      ? 'border-[var(--primary)] bg-[var(--primary)] text-[var(--primary-foreground)]'
+      : 'border-[var(--border)] text-[var(--muted-foreground)] hover:bg-[var(--accent)]'
+  }`
 
 export function BuildOptionsPanel() {
   const buildOptions = useAppStore((state) => state.buildOptions)
@@ -156,6 +164,55 @@ export function BuildOptionsPanel() {
               <HelpTip help={arg.tip} />
             </label>
           ))}
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <span className="text-[13px] font-medium">常用预设</span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="w-14 shrink-0 text-[12px] text-[var(--muted-foreground)]">Profiles</span>
+            {PROFILE_PRESETS.map((preset) => {
+              const active = buildOptions.profiles.includes(preset.value)
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  title={preset.description}
+                  aria-pressed={active}
+                  className={presetChipClass(active)}
+                  onClick={() => {
+                    setProfilesDraft(null)
+                    setBuildOption(
+                      'profiles',
+                      togglePresetValue(buildOptions.profiles, preset.value),
+                    )
+                  }}
+                >
+                  {preset.label}
+                </button>
+              )
+            })}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="w-14 shrink-0 text-[12px] text-[var(--muted-foreground)]">参数</span>
+            {EXTRA_ARG_PRESETS.map((preset) => {
+              const active = extraArgs.includes(preset.value)
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  title={preset.description}
+                  aria-pressed={active}
+                  className={presetChipClass(active)}
+                  onClick={() => {
+                    setExtraArgsDraft(null)
+                    setExtraArgs(togglePresetValue(extraArgs, preset.value))
+                  }}
+                >
+                  {preset.label}
+                </button>
+              )
+            })}
+          </div>
         </div>
 
         <label className="flex flex-col gap-1.5 text-[13px]">

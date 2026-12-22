@@ -405,6 +405,119 @@ pub async fn delete_build_artifact(
     .await
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupArtifactsResult {
+    pub removed_count: u32,
+    pub freed_bytes: u64,
+}
+
+/// 清理项目下 target 目录中超过指定天数的旧构建产物（仅匹配产物文件类型）。
+#[tauri::command]
+pub async fn cleanup_old_artifacts(
+    app: AppHandle,
+    project_root: String,
+    older_than_days: u32,
+) -> AppResult<CleanupArtifactsResult> {
+    let days = older_than_days.clamp(1, 3650);
+    app_logger::log_info(
+        &app,
+        "filesystem.artifacts.cleanup.start",
+        format!("project_root={}, days={}", project_root, days),
+    );
+    let log_root = project_root.clone();
+    let result = blocking::run(move || cleanup_old_artifacts_sync(&project_root, days)).await;
+    match &result {
+        Ok(cleanup) => app_logger::log_info(
+            &app,
+            "filesystem.artifacts.cleanup.done",
+            format!(
+                "project_root={}, removed={}, freed_bytes={}",
+                log_root, cleanup.removed_count, cleanup.freed_bytes
+            ),
+        ),
+        Err(error) => app_logger::log_error(
+            &app,
+            "filesystem.artifacts.cleanup.failed",
+            format!("project_root={}, error={}", log_root, error),
+        ),
+    }
+    result
+}
+
+fn cleanup_old_artifacts_sync(
+    project_root: &str,
+    older_than_days: u32,
+) -> AppResult<CleanupArtifactsResult> {
+    let root = PathBuf::from(project_root);
+    if !root.is_dir() {
+        return Err(to_user_error(format!("项目目录不存在：{}", project_root)));
+    }
+    if !root.join("pom.xml").is_file() {
+        return Err(to_user_error(
+            "所选目录不是有效的 Maven 项目：缺少 pom.xml。".to_string(),
+        ));
+    }
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(
+            older_than_days as u64 * 24 * 60 * 60,
+        ))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let mut result = CleanupArtifactsResult {
+        removed_count: 0,
+        freed_bytes: 0,
+    };
+    cleanup_old_artifacts_walk(&root, cutoff, 0, &mut result);
+    Ok(result)
+}
+
+fn cleanup_old_artifacts_walk(
+    dir: &Path,
+    cutoff: std::time::SystemTime,
+    depth: usize,
+    result: &mut CleanupArtifactsResult,
+) {
+    if depth > MAX_SCAN_DEPTH {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.eq_ignore_ascii_case("target") {
+            let Ok(target_entries) = fs::read_dir(&path) else {
+                continue;
+            };
+            for target_entry in target_entries.flatten() {
+                let file_path = target_entry.path();
+                if !file_path.is_file() || !is_package_file(&file_path) {
+                    continue;
+                }
+                let Ok(metadata) = target_entry.metadata() else {
+                    continue;
+                };
+                let Ok(modified) = metadata.modified() else {
+                    continue;
+                };
+                if modified >= cutoff {
+                    continue;
+                }
+                if fs::remove_file(&file_path).is_ok() {
+                    result.removed_count += 1;
+                    result.freed_bytes += metadata.len();
+                }
+            }
+        } else if !is_ignored_dir(&path) {
+            cleanup_old_artifacts_walk(&path, cutoff, depth + 1, result);
+        }
+    }
+}
+
 fn nearest_existing_parent(path: &Path) -> Option<PathBuf> {
     path.ancestors()
         .skip(1)

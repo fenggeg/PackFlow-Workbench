@@ -207,3 +207,35 @@ pub async fn open_app_data_dir(app: AppHandle) -> AppResult<()> {
     let dir = storage::app_data_dir(&app)?;
     crate::commands::filesystem::open_path_in_explorer(app, dir.to_string_lossy().to_string()).await
 }
+
+/// 按指定保留策略清理过期日志，返回删除的文件数量
+#[tauri::command]
+pub async fn cleanup_logs(
+    app: AppHandle,
+    retention_days: Option<u32>,
+    build_log_limit: Option<u32>,
+) -> AppResult<u32> {
+    app_logger::log_info(
+        &app,
+        "data.logs.cleanup.start",
+        format!("retention_days={:?}, build_log_limit={:?}", retention_days, build_log_limit),
+    );
+    let task_app = app.clone();
+    let result = blocking::run(move || {
+        app_logger::cleanup_logs_now(&task_app, retention_days, build_log_limit)
+    })
+    .await;
+    match &result {
+        Ok(removed) => app_logger::log_info(
+            &app,
+            "data.logs.cleanup.done",
+            format!("removed={}", removed),
+        ),
+        Err(error) => app_logger::log_error(
+            &app,
+            "data.logs.cleanup.failed",
+            format!("error={}", error),
+        ),
+    }
+    result
+}

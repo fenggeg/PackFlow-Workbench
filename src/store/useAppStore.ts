@@ -4,6 +4,7 @@ import {diagnoseBuildFailure} from '../services/buildDiagnosisService'
 import {appendBoundedItems} from '../utils/boundedBuffer'
 import {normalizeBuildOptions} from '../utils/buildOptions'
 import {getErrorMessage} from '../utils/errors'
+import {extractFailedModules} from '../utils/failedModules'
 import {notifyError, notifySuccess} from './useFeedbackStore'
 import {useBuildProgressStore} from './useBuildProgressStore'
 import {useBuildSessionStore} from './useBuildSessionStore'
@@ -21,6 +22,7 @@ import type {
     BuildOptions,
     BuildStatus,
     BuildTemplate,
+    GitBuildSnapshot,
     MavenModule,
     MavenProject,
     PersistedBuildStatus,
@@ -40,6 +42,8 @@ interface AppState {
   logFocusRequest?: {line: string; token: number}
   logs: BuildLogEvent[]
   diagnosis?: BuildDiagnosis
+  /** 最近一次失败构建解析出的失败模块相对路径 */
+  failedModules: string[]
   artifacts: BuildArtifact[]
   history: BuildHistoryRecord[]
   templates: BuildTemplate[]
@@ -78,6 +82,10 @@ interface AppState {
   runPreflight: () => Promise<PreflightResult | undefined>
   /** 返回是否真正发起了构建（预检未通过 / 被拦截 / 启动失败均为 false） */
   startBuild: () => Promise<boolean>
+  /** 仅重试失败模块（解除命令锁并按失败模块范围重新生成命令） */
+  retryFailedModules: (modulePaths?: string[]) => Promise<boolean>
+  /** 从历史记录重试失败模块（必要时先切换项目） */
+  retryFailedModulesFromHistory: (record: BuildHistoryRecord) => Promise<boolean>
   cancelBuild: () => Promise<void>
   appendBuildLog: (event: BuildLogEvent) => void
   clearBuildLogs: () => void
@@ -261,6 +269,7 @@ interface LaunchSnapshot {
   buildOptions: BuildOptions
   selectedModules: MavenModule[]
   environment: BuildEnvironment
+  gitSnapshot?: GitBuildSnapshot
 }
 let launchSnapshot: LaunchSnapshot | null = null
 
@@ -278,6 +287,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   buildOptions: createDefaultBuildOptions(),
   logs: [],
   diagnosis: undefined,
+  failedModules: [],
   artifacts: [],
   history: [],
   templates: [],
@@ -340,6 +350,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedModuleIds: [],
       logs: [],
       diagnosis: undefined,
+      failedModules: [],
       artifacts: [],
       preflight: undefined,
     })
@@ -664,10 +675,18 @@ export const useAppStore = create<AppState>((set, get) => ({
         fail('请先选择项目并确认构建命令。')
         return false
       }
+      // Git 信息只是附加上下文，命令执行失败不影响构建本身
+      let gitSnapshot: GitBuildSnapshot | undefined
+      try {
+        gitSnapshot = await api.getGitBuildSnapshot(launchBuildOptions.projectRoot)
+      } catch {
+        gitSnapshot = undefined
+      }
       launchSnapshot = {
         buildOptions: { ...launchBuildOptions },
         selectedModules: [...launchModules],
         environment: { ...launchEnvironment },
+        gitSnapshot,
       }
 
       // 同步提交 RUNNING：UI 立即进入构建态；此后只剩发起 IPC 一段异步窗口
@@ -675,6 +694,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         logs: [],
         diagnosis: undefined,
+        failedModules: [],
         artifacts: [],
         error: undefined,
       })
@@ -788,7 +808,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       clearTimeout(logFlushTimer)
       logFlushTimer = null
     }
-    set({ logs: [], diagnosis: undefined })
+    set({ logs: [], diagnosis: undefined, failedModules: [] })
     useBuildProgressStore.getState().reset()
   },
 
@@ -809,6 +829,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // 历史记录使用启动时固化的快照，避免运行期间修改参数/环境导致记录与实际执行不一致
     const snapshot = launchSnapshot
     const { logs } = get()
+    const currentProject = get().project
     const buildOptions = snapshot?.buildOptions ?? get().buildOptions
     const selectedModules = snapshot?.selectedModules ?? get().selectedModules
     const environment = snapshot?.environment ?? envStore().environment
@@ -816,6 +837,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     const diagnosis = event.status === 'FAILED'
       ? diagnoseBuildFailure(event.buildId, logs, environment)
       : undefined
+    const failedModules = event.status === 'FAILED'
+      ? extractFailedModules(
+          logs,
+          currentProject?.modules ?? [],
+          currentProject?.artifactId,
+        )
+      : []
     const record: BuildHistoryRecord = {
       id: event.buildId,
       createdAt: new Date(startedAt ?? Date.now()).toISOString(),
@@ -832,6 +860,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       artifacts: [],
       // 记录日志文件位置，之后可在历史里回看完整日志
       logPath: event.logPath,
+      gitBranch: snapshot?.gitSnapshot?.branch,
+      gitCommitHash: snapshot?.gitSnapshot?.commitHash,
+      gitCommitShortHash: snapshot?.gitSnapshot?.shortHash,
+      gitCommitSubject: snapshot?.gitSnapshot?.subject,
+      failedModules,
+      diagnosis,
     }
     launchSnapshot = null
     // 同步进度状态：失败/取消立即标记，成功则进入产物扫描阶段
@@ -873,7 +907,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         console.error('Failed to save build history:', error)
       }
     })()
-    set({ diagnosis })
+    set({ diagnosis, failedModules })
     // finalizing → done：写入最终状态与耗时，清空会话身份。
     // 队列 store 订阅 status 离开 RUNNING 的迁移来调度下一项。
     session.finish(toHistoryStatus(event.status), event.durationMs)
@@ -949,9 +983,65 @@ export const useAppStore = create<AppState>((set, get) => ({
       buildOptions,
       // 仅载入参数：旧记录的耗时与产物不回填，避免看起来像刚跑完
       artifacts: [],
+      failedModules: [],
       preflight: undefined,
     })
     return true
+  },
+
+  retryFailedModules: async (modulePaths?: string[]) => {
+    const paths = (modulePaths && modulePaths.length > 0 ? modulePaths : get().failedModules) ?? []
+    const project = get().project
+    if (!project) {
+      fail('请先选择项目。')
+      return false
+    }
+    if (paths.length === 0) {
+      fail('没有可重试的失败模块信息。')
+      return false
+    }
+    if (useBuildSessionStore.getState().isBusy()) {
+      fail('构建进行中，请先停止当前构建再重试。')
+      return false
+    }
+    const allModules = flattenModules(project.modules)
+    const ids = paths
+      .map((path) => {
+        if (!path) return undefined
+        return allModules.find((item) => item.relativePath === path)?.id
+      })
+      .filter((id): id is string => Boolean(id))
+    // 解除命令锁定，让预览按缩小的模块范围重新生成实际执行的命令
+    set((state) => ({
+      buildOptions: {...state.buildOptions, commandLocked: false},
+    }))
+    if (paths.some((path) => path === '') || ids.length === 0) {
+      get().selectAllProject()
+    } else {
+      get().setSelectedModules(ids)
+    }
+    return get().startBuild()
+  },
+
+  retryFailedModulesFromHistory: async (record: BuildHistoryRecord) => {
+    const failedModules = record.failedModules ?? []
+    if (failedModules.length === 0) {
+      fail('该历史记录没有失败模块信息。')
+      return false
+    }
+    if (useBuildSessionStore.getState().isBusy()) {
+      fail('构建进行中，请先停止当前构建再重试。')
+      return false
+    }
+    if (get().project?.rootPath !== record.projectRoot) {
+      await get().parseProjectPath(record.projectRoot)
+      if (get().project?.rootPath !== record.projectRoot) {
+        return false
+      }
+    }
+    const loaded = await get().rerunHistory(record)
+    if (!loaded) return false
+    return get().retryFailedModules(failedModules)
   },
 
   rerunHistoryNow: async (record: BuildHistoryRecord) => {

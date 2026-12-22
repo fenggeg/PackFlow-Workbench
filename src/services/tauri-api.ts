@@ -14,13 +14,16 @@ import type {
   BuildLogEvent,
   BuildOptions,
   BuildTemplate,
+  CleanupArtifactsResult,
   DependencyConflict,
   DependencyConflictResult,
   EnvironmentSettings,
+  GitBuildSnapshot,
   GitCommit,
   GitPullResult,
   GitRepositoryStatus,
   GitSwitchBranchResult,
+  JarArchiveDiff,
   JarBackupInfo,
   JarEntryContent,
   JarInspection,
@@ -194,6 +197,10 @@ export const api = {
   updateJarEntries: (path: string, updates: { name: string; content: string }[]) =>
     invoke<JarUpdateResult>('update_jar_entries', { path, updates }),
 
+  /** 对比两个归档的条目差异（新增/移除/内容变化，文本条目附带内容用于 diff） */
+  diffJarArchives: (path: string, otherPath: string) =>
+    invoke<JarArchiveDiff>('diff_jar_archives', { path, otherPath }),
+
   /** 列出归档同目录下的自动备份文件（<归档名>.bak-时间戳），按时间倒序 */
   listJarBackups: (path: string) => invoke<JarBackupInfo[]>('list_jar_backups', { path }),
 
@@ -210,6 +217,9 @@ export const api = {
 
   checkGitStatus: (rootPath: string) =>
     invoke<GitRepositoryStatus>('check_git_status', { rootPath }),
+
+  getGitBuildSnapshot: (rootPath: string) =>
+    invoke<GitBuildSnapshot>('get_git_build_snapshot', { rootPath }),
 
   listGitCommits: (rootPath: string, limit = 30) =>
     invoke<GitCommit[]>('list_git_commits', { rootPath, limit }),
@@ -269,6 +279,12 @@ export const api = {
     invoke<string>('export_diagnostics', { targetPath, content }),
 
   openAppDataDir: () => invoke<void>('open_app_data_dir'),
+
+  cleanupOldArtifacts: (projectRoot: string, olderThanDays: number) =>
+    invoke<CleanupArtifactsResult>('cleanup_old_artifacts', { projectRoot, olderThanDays }),
+
+  cleanupLogs: (retentionDays?: number, buildLogLimit?: number) =>
+    invoke<number>('cleanup_logs', { retentionDays, buildLogLimit }),
 
   readTextFile: (path: string, maxBytes?: number) =>
     invoke<string>('read_text_file', { path, maxBytes }),

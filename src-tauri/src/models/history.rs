@@ -23,4 +23,19 @@ pub struct BuildHistoryRecord {
     /// 构建日志文件路径，用于回看历史构建的完整输出
     #[serde(default)]
     pub log_path: Option<String>,
+    /// 构建启动时记录的 Git 分支与提交信息
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub git_commit_hash: Option<String>,
+    #[serde(default)]
+    pub git_commit_short_hash: Option<String>,
+    #[serde(default)]
+    pub git_commit_subject: Option<String>,
+    /// 失败时解析出的失败模块相对路径（用于一键仅重试失败模块）
+    #[serde(default)]
+    pub failed_modules: Vec<String>,
+    /// 失败诊断结果快照（前端结构，后端只做透传存储）
+    #[serde(default)]
+    pub diagnosis: Option<serde_json::Value>,
 }

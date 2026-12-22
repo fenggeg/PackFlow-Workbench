@@ -1,4 +1,4 @@
-import {FileSearch, FolderOpen, RefreshCw, Settings, ArrowLeftRight} from 'lucide-react'
+import {AlertTriangle, FileSearch, FolderOpen, RefreshCw, Settings, ShieldCheck, ArrowLeftRight} from 'lucide-react'
 import {useState} from 'react'
 import {Button} from '@/components/ui/button'
 import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
@@ -14,11 +14,16 @@ import {MonoText} from '@/components/ui/mono-text'
 import {StatusPill} from '@/components/ui/status-pill'
 import {Tooltip, TooltipContent, TooltipTrigger} from '@/components/ui/tooltip'
 import {buildEnvironmentCenterItems, sourceText, statusToneOf} from '@/services/environmentCenterService'
-import {selectLocalDirectory, selectLocalFile} from '@/services/tauri-api'
+import {
+  buildEnvironmentHealth,
+  type EnvironmentHealthAction,
+} from '@/services/environmentHealthService'
+import {api, selectLocalDirectory, selectLocalFile} from '@/services/tauri-api'
 import {useAppStore} from '@/store/useAppStore'
 import {useEnvironmentStore} from '@/store/useEnvironmentStore'
-import {describeError, notifyError} from '@/store/useFeedbackStore'
+import {describeError, notifyError, notifySuccess} from '@/store/useFeedbackStore'
 import type {EnvironmentProfile} from '@/types/domain'
+import {copyText} from '@/utils/clipboard'
 import {JdkRegistryPanel} from './JdkRegistryPanel'
 
 export function EnvPanel() {
@@ -115,9 +120,45 @@ export function EnvPanel() {
     }
   }
 
+  const handleHealthAction = async (action: EnvironmentHealthAction) => {
+    try {
+      if (action.kind === 'url' && action.payload) {
+        await api.openExternalUrl(action.payload)
+        return
+      }
+      if (action.kind === 'copy' && action.payload) {
+        await copyText(action.payload)
+        notifySuccess('已复制命令', action.payload)
+        return
+      }
+      if (action.kind === 'refresh') {
+        await refreshEnvironment(currentProjectPath || undefined)
+        return
+      }
+      if (action.kind === 'manage-jdk') {
+        setJdkOpen(true)
+        return
+      }
+      if (action.kind === 'manage-maven') {
+        setPathModalOpen(true)
+        return
+      }
+      if (action.kind === 'use-wrapper') {
+        await saveProjectEnv({useMavenWrapper: true})
+        return
+      }
+      if (action.kind === 'use-local-maven') {
+        await saveProjectEnv({useMavenWrapper: false})
+      }
+    } catch (error) {
+      notifyError('操作失败', describeError(error))
+    }
+  }
+
   const jdkItem = items.find((i) => i.key === 'jdk')
   const otherItems = items.filter((i) => i.key !== 'jdk')
   const hasProject = Boolean(currentProjectPath)
+  const healthIssues = buildEnvironmentHealth(environment)
 
   const renderSummary = (item: (typeof items)[number], onClick?: () => void) => {
     const content = (
@@ -174,6 +215,45 @@ export function EnvPanel() {
         </div>
       </CardHeader>
       <CardContent className="flex flex-col gap-2.5">
+        <div className="flex flex-col gap-1.5 rounded-[var(--radius)] border border-[var(--border)] px-3 py-2">
+          <span className="flex items-center gap-1.5 text-[13px] font-medium">
+            <ShieldCheck className="size-4 text-[var(--muted-foreground)]" />
+            环境体检
+          </span>
+          {healthIssues.length === 0 ? (
+            <span className="text-[12px] text-[var(--success)]">环境检查通过，可以直接开始构建。</span>
+          ) : (
+            <ul className="m-0 flex list-none flex-col gap-2 p-0">
+              {healthIssues.map((issue) => (
+                <li key={issue.id} className="flex flex-col gap-1">
+                  <span
+                    className={`flex items-start gap-1.5 text-[12px] font-medium ${
+                      issue.severity === 'error' ? 'text-[var(--error)]' : 'text-[var(--warning)]'
+                    }`}
+                  >
+                    <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+                    {issue.title}
+                  </span>
+                  <span className="text-[12px] text-[var(--muted-foreground)]">{issue.detail}</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {issue.actions.map((action) => (
+                      <Button
+                        key={`${issue.id}-${action.kind}-${action.label}`}
+                        variant="secondary"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => void handleHealthAction(action)}
+                      >
+                        {action.label}
+                      </Button>
+                    ))}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
         <div className="flex flex-col gap-1">
           <span className="text-[13px] font-medium">当前执行器</span>
           <MonoText className="truncate text-[12px] text-[var(--muted-foreground)]" title={currentExecutor}>

@@ -827,6 +827,238 @@ pub async fn restore_jar_backup(
     result
 }
 
+const MAX_DIFF_TEXT_ENTRIES: usize = 50;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JarDiffEntry {
+    pub name: String,
+    pub size_before: Option<u64>,
+    pub size_after: Option<u64>,
+    pub is_text: bool,
+    pub content_before: Option<String>,
+    pub content_after: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JarArchiveDiff {
+    pub path_a: String,
+    pub path_b: String,
+    pub added: Vec<JarDiffEntry>,
+    pub removed: Vec<JarDiffEntry>,
+    pub changed: Vec<JarDiffEntry>,
+    pub unchanged_count: usize,
+    pub truncated: bool,
+}
+
+fn looks_like_text_name(name: &str) -> bool {
+    // 空内容只做扩展名判断，用于决定是否值得解压读取内容
+    is_text_entry(name, &[])
+}
+
+fn collect_archive_meta(
+    archive: &mut ZipArchive<File>,
+) -> AppResult<(HashMap<String, (u64, u32)>, bool)> {
+    let total = archive.len();
+    let truncated = total > MAX_ENTRIES;
+    let mut map = HashMap::new();
+    for index in 0..total.min(MAX_ENTRIES) {
+        let entry = archive
+            .by_index_raw(index)
+            .map_err(|error| to_user_error(format!("无法读取归档条目：{}", error)))?;
+        if entry.is_dir() {
+            continue;
+        }
+        map.insert(entry.name().to_string(), (entry.size(), entry.crc32()));
+    }
+    Ok((map, truncated))
+}
+
+fn read_entry_preview(archive: &mut ZipArchive<File>, name: &str) -> (bool, Option<String>) {
+    let Ok(mut entry) = archive.by_name(name) else {
+        return (false, None);
+    };
+    let mut buffer = Vec::new();
+    if entry.by_ref().take(MAX_ENTRY_BYTES).read_to_end(&mut buffer).is_err() {
+        return (false, None);
+    }
+    let is_text = is_text_entry(name, &buffer);
+    if is_text {
+        (true, Some(String::from_utf8_lossy(&buffer).to_string()))
+    } else {
+        (false, None)
+    }
+}
+
+fn diff_jar_archives_sync(path_a: &str, path_b: &str) -> AppResult<JarArchiveDiff> {
+    let target_a = ensure_archive_path(path_a)?;
+    let target_b = ensure_archive_path(path_b)?;
+    let file_a = File::open(&target_a)
+        .map_err(|error| to_user_error(format!("无法打开归档文件：{}", error)))?;
+    let mut archive_a = ZipArchive::new(file_a)
+        .map_err(|error| to_user_error(format!("无法解析归档文件：{}", error)))?;
+    let file_b = File::open(&target_b)
+        .map_err(|error| to_user_error(format!("无法打开归档文件：{}", error)))?;
+    let mut archive_b = ZipArchive::new(file_b)
+        .map_err(|error| to_user_error(format!("无法解析归档文件：{}", error)))?;
+
+    let (meta_a, truncated_a) = collect_archive_meta(&mut archive_a)?;
+    let (meta_b, truncated_b) = collect_archive_meta(&mut archive_b)?;
+
+    let mut added_names: Vec<String> = meta_b
+        .keys()
+        .filter(|name| !meta_a.contains_key(*name))
+        .cloned()
+        .collect();
+    added_names.sort();
+    let mut removed_names: Vec<String> = meta_a
+        .keys()
+        .filter(|name| !meta_b.contains_key(*name))
+        .cloned()
+        .collect();
+    removed_names.sort();
+    let mut changed_names: Vec<String> = meta_a
+        .iter()
+        .filter_map(|(name, (size_a, crc_a))| {
+            meta_b
+                .get(name)
+                .filter(|(size_b, crc_b)| size_a != size_b || crc_a != crc_b)
+                .map(|_| name.clone())
+        })
+        .collect();
+    changed_names.sort();
+    let common_count = meta_a.keys().filter(|name| meta_b.contains_key(*name)).count();
+    let unchanged_count = common_count.saturating_sub(changed_names.len());
+
+    let mut truncated = truncated_a || truncated_b;
+    let mut text_budget = MAX_DIFF_TEXT_ENTRIES;
+
+    let mut added = Vec::new();
+    for name in added_names {
+        let size_after = meta_b.get(&name).map(|(size, _)| *size);
+        let looks_text = looks_like_text_name(&name);
+        let mut is_text = looks_text;
+        let mut content_after = None;
+        if looks_text {
+            if text_budget > 0 {
+                text_budget -= 1;
+                let (detected, content) = read_entry_preview(&mut archive_b, &name);
+                is_text = detected;
+                content_after = content;
+            } else {
+                truncated = true;
+            }
+        }
+        added.push(JarDiffEntry {
+            name,
+            size_before: None,
+            size_after,
+            is_text,
+            content_before: None,
+            content_after,
+        });
+    }
+
+    let mut removed = Vec::new();
+    for name in removed_names {
+        let size_before = meta_a.get(&name).map(|(size, _)| *size);
+        let looks_text = looks_like_text_name(&name);
+        let mut is_text = looks_text;
+        let mut content_before = None;
+        if looks_text {
+            if text_budget > 0 {
+                text_budget -= 1;
+                let (detected, content) = read_entry_preview(&mut archive_a, &name);
+                is_text = detected;
+                content_before = content;
+            } else {
+                truncated = true;
+            }
+        }
+        removed.push(JarDiffEntry {
+            name,
+            size_before,
+            size_after: None,
+            is_text,
+            content_before,
+            content_after: None,
+        });
+    }
+
+    let mut changed = Vec::new();
+    for name in changed_names {
+        let size_before = meta_a.get(&name).map(|(size, _)| *size);
+        let size_after = meta_b.get(&name).map(|(size, _)| *size);
+        let looks_text = looks_like_text_name(&name);
+        let mut is_text = looks_text;
+        let mut content_before = None;
+        let mut content_after = None;
+        if looks_text {
+            if text_budget > 0 {
+                text_budget -= 1;
+                let (detected_a, before) = read_entry_preview(&mut archive_a, &name);
+                let (detected_b, after) = read_entry_preview(&mut archive_b, &name);
+                is_text = detected_a || detected_b;
+                content_before = before;
+                content_after = after;
+            } else {
+                truncated = true;
+            }
+        }
+        changed.push(JarDiffEntry {
+            name,
+            size_before,
+            size_after,
+            is_text,
+            content_before,
+            content_after,
+        });
+    }
+
+    Ok(JarArchiveDiff {
+        path_a: target_a.to_string_lossy().to_string(),
+        path_b: target_b.to_string_lossy().to_string(),
+        added,
+        removed,
+        changed,
+        unchanged_count,
+        truncated,
+    })
+}
+
+/// 对比两个归档：列出新增、移除、内容变化与未变化的条目；文本条目附带有限内容用于 diff。
+#[tauri::command]
+pub async fn diff_jar_archives(
+    app: AppHandle,
+    path: String,
+    other_path: String,
+) -> AppResult<JarArchiveDiff> {
+    app_logger::log_info(
+        &app,
+        "jar.diff.start",
+        format!("path={}, other_path={}", path, other_path),
+    );
+    let task_path = path.clone();
+    let task_other = other_path.clone();
+    let result = blocking::run(move || diff_jar_archives_sync(&task_path, &task_other)).await;
+    match &result {
+        Ok(diff) => app_logger::log_info(
+            &app,
+            "jar.diff.done",
+            format!(
+                "added={}, removed={}, changed={}, unchanged={}",
+                diff.added.len(),
+                diff.removed.len(),
+                diff.changed.len(),
+                diff.unchanged_count
+            ),
+        ),
+        Err(error) => app_logger::log_error(&app, "jar.diff.failed", format!("error={}", error)),
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ensure_entry_editable_size, is_valid_backup_file_name, MAX_ENTRY_BYTES};
@@ -874,5 +1106,68 @@ mod tests {
     fn allows_editing_entry_at_or_below_read_limit() {
         assert!(ensure_entry_editable_size("application.yml", MAX_ENTRY_BYTES).is_ok());
         assert!(ensure_entry_editable_size("application.yml", 128).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod diff_tests {
+    use super::diff_jar_archives_sync;
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::Path;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn write_zip(path: &Path, entries: &[(&str, &str)]) {
+        let file = File::create(path).expect("create zip");
+        let mut writer = ZipWriter::new(file);
+        for (name, content) in entries {
+            writer
+                .start_file(*name, SimpleFileOptions::default())
+                .expect("start file");
+            writer.write_all(content.as_bytes()).expect("write content");
+        }
+        writer.finish().expect("finish zip");
+    }
+
+    #[test]
+    fn compares_added_removed_changed_entries() {
+        let dir = std::env::temp_dir().join(format!("pf-jar-diff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_a = dir.join("a.jar");
+        let path_b = dir.join("b.jar");
+        write_zip(
+            &path_a,
+            &[
+                ("keep.txt", "same"),
+                ("conf/config.yml", "a: 1\n"),
+                ("removed.txt", "gone"),
+            ],
+        );
+        write_zip(
+            &path_b,
+            &[
+                ("keep.txt", "same"),
+                ("conf/config.yml", "a: 2\n"),
+                ("added.txt", "new"),
+            ],
+        );
+
+        let diff = diff_jar_archives_sync(
+            &path_a.to_string_lossy(),
+            &path_b.to_string_lossy(),
+        )
+        .expect("diff archives");
+
+        assert_eq!(diff.added.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["added.txt"]);
+        assert_eq!(diff.removed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["removed.txt"]);
+        assert_eq!(diff.changed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["conf/config.yml"]);
+        assert_eq!(diff.unchanged_count, 1);
+        let changed = &diff.changed[0];
+        assert!(changed.is_text);
+        assert_eq!(changed.content_before.as_deref(), Some("a: 1\n"));
+        assert_eq!(changed.content_after.as_deref(), Some("a: 2\n"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

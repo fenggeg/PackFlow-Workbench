@@ -328,13 +328,37 @@ pub fn detect_dependency_conflicts(
         None
     };
 
-    // 解析每个模块的依赖树，提取冲突
+    // 解析每个模块的依赖树，提取冲突并汇总完整依赖快照
     let coord_re = Regex::new(COORD_PATTERN).unwrap();
     let mut module_results = Vec::new();
+    let mut snapshot_entries: Vec<crate::models::dependency::DependencySnapshotEntry> = Vec::new();
+    let mut snapshot_seen: HashSet<(String, String, String, String)> = HashSet::new();
 
     for (module_id, artifact_id, lines) in &module_sections {
         let output = lines.join("\n");
         let deps = parse_dep_tree(&output, &coord_re);
+        for dep in &deps {
+            // 只快照实际选中的依赖版本（忽略被冲突裁决掉的 omitted 项）
+            if dep.is_omitted {
+                continue;
+            }
+            let key = (
+                module_id.clone(),
+                dep.group_id.clone(),
+                dep.artifact_id.clone(),
+                dep.version.clone(),
+            );
+            if snapshot_seen.insert(key) {
+                snapshot_entries.push(
+                    crate::models::dependency::DependencySnapshotEntry {
+                        module_id: module_id.clone(),
+                        group_id: dep.group_id.clone(),
+                        artifact_id: dep.artifact_id.clone(),
+                        version: dep.version.clone(),
+                    },
+                );
+            }
+        }
         let conflicts = find_conflicts(&deps, module_id);
         if !conflicts.is_empty() {
             module_results.push(ModuleConflictResult {
@@ -359,6 +383,9 @@ pub fn detect_dependency_conflicts(
         modules: module_results,
         has_conflicts,
         warning,
+        snapshot: Some(crate::models::dependency::DependencySnapshot {
+            entries: snapshot_entries,
+        }),
     })
 }
 

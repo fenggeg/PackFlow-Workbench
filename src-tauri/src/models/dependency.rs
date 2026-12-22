@@ -57,6 +57,23 @@ pub struct ModuleConflictResult {
     pub conflicts: Vec<DependencyConflict>,
 }
 
+/// 依赖快照中的单条依赖（解析后的固定版本）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencySnapshotEntry {
+    pub module_id: String,
+    pub group_id: String,
+    pub artifact_id: String,
+    pub version: String,
+}
+
+/// 一次依赖扫描得到的完整依赖快照，用于和上次扫描结果做差异对比
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencySnapshot {
+    pub entries: Vec<DependencySnapshotEntry>,
+}
+
 /// Overall result of dependency conflict detection
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,4 +85,7 @@ pub struct DependencyConflictResult {
     /// 为空表示这次扫描结果可信。
     #[serde(default)]
     pub warning: Option<String>,
+    /// 解析出的全部依赖快照（供前后两次扫描对比）
+    #[serde(default)]
+    pub snapshot: Option<DependencySnapshot>,
 }

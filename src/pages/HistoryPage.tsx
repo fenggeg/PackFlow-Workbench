@@ -3,6 +3,7 @@ import {Card, CardContent} from '@/components/ui/card'
 import {PageHeader} from '@/components/ui/page-header'
 import {StatusPill} from '@/components/ui/status-pill'
 import {HistoryTable} from '@/components/HistoryTable/HistoryTable'
+import {HistoryTrendPanel} from '@/components/HistoryTable/HistoryTrendPanel'
 import {useAppStore} from '@/store/useAppStore'
 import {formatDuration, summarizeHistory} from '@/utils/buildStats'
 
@@ -52,6 +53,7 @@ export function HistoryPage() {
           ) : null}
         </CardContent>
       </Card>
+      <HistoryTrendPanel />
       <div className="min-w-0">
         <HistoryTable />
       </div>

@@ -23,13 +23,61 @@ interface BuildQueueState {
   items: QueueItem[]
   /** 防止 runNext 重入：启动过程本身是异步的 */
   running: boolean
+  /** 队列暂停：暂停后不再自动启动下一项，当前构建不受影响 */
+  paused: boolean
   enqueueCurrent: () => void
   enqueueProjects: (projectRoots: string[]) => void
   removeItem: (id: string) => void
+  reorderItem: (id: string, targetId: string) => void
+  retryItem: (id: string) => void
+  pauseQueue: () => void
+  resumeQueue: () => void
   clearFinished: () => void
   clearAll: () => void
   markRunningFinished: (status: BuildStatus, durationMs: number) => void
   runNext: () => Promise<void>
+}
+
+const STORAGE_KEY = 'packflow-build-queue-v1'
+
+interface PersistedQueue {
+  items: QueueItem[]
+  paused: boolean
+}
+
+const isQueueItem = (value: unknown): value is QueueItem => {
+  if (!value || typeof value !== 'object') return false
+  const item = value as Partial<QueueItem>
+  return (
+    typeof item.id === 'string'
+    && typeof item.projectRoot === 'string'
+    && typeof item.status === 'string'
+    && Boolean(item.options && typeof item.options === 'object')
+  )
+}
+
+const loadPersistedQueue = (): PersistedQueue => {
+  if (typeof localStorage === 'undefined') {
+    return {items: [], paused: false}
+  }
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return {items: [], paused: false}
+    const parsed = JSON.parse(raw) as Partial<PersistedQueue>
+    const items = Array.isArray(parsed.items)
+      ? parsed.items
+          .filter(isQueueItem)
+          // 应用重启后原运行中的任务已不存在，重置为等待中由用户决定是否继续
+          .map((item) =>
+            item.status === 'running'
+              ? {...item, status: 'waiting' as const, durationMs: undefined}
+              : item,
+          )
+      : []
+    return {items, paused: Boolean(parsed.paused)}
+  } catch {
+    return {items: [], paused: false}
+  }
 }
 
 const mapStatus = (status: BuildStatus): QueueItemStatus => {
@@ -44,9 +92,12 @@ const mapStatus = (status: BuildStatus): QueueItemStatus => {
  * 说明：日志、进度等仍跟随当前活动构建（单任务视图），队列只负责调度下一个。
  * 这样既补上了「连续构建」的能力，又不需要重构既有的单任务状态模型。
  */
+const persistedQueue = loadPersistedQueue()
+
 export const useBuildQueueStore = create<BuildQueueState>((set, get) => ({
-  items: [],
+  items: persistedQueue.items,
   running: false,
+  paused: persistedQueue.paused,
 
   enqueueCurrent: () => {
     const state = useAppStore.getState()
@@ -94,6 +145,45 @@ export const useBuildQueueStore = create<BuildQueueState>((set, get) => ({
     set((current) => ({items: current.items.filter((item) => item.id !== id)}))
   },
 
+  reorderItem: (id, targetId) => {
+    if (id === targetId) return
+    const items = get().items
+    const from = items.find((item) => item.id === id)
+    const target = items.find((item) => item.id === targetId)
+    if (!from || !target) return
+    // 运行中的任务位置固定，避免把正在执行的构建插到等待项后面造成视觉误导
+    if (from.status === 'running' || target.status === 'running') return
+    const rest = items.filter((item) => item.id !== id)
+    const targetIndex = rest.findIndex((item) => item.id === targetId)
+    if (targetIndex === -1) return
+    rest.splice(targetIndex, 0, from)
+    set({items: rest})
+  },
+
+  retryItem: (id) => {
+    const item = get().items.find((entry) => entry.id === id)
+    if (!item || item.status === 'running' || item.status === 'waiting') return
+    set((current) => ({
+      items: current.items.map((entry) =>
+        entry.id === id
+          ? {...entry, status: 'waiting', durationMs: undefined}
+          : entry,
+      ),
+    }))
+    if (!get().paused) {
+      void get().runNext()
+    }
+  },
+
+  pauseQueue: () => {
+    set({paused: true})
+  },
+
+  resumeQueue: () => {
+    set({paused: false})
+    void get().runNext()
+  },
+
   clearFinished: () => {
     set((current) => ({items: current.items.filter((item) => item.status === 'waiting' || item.status === 'running')}))
   },
@@ -110,6 +200,7 @@ export const useBuildQueueStore = create<BuildQueueState>((set, get) => ({
 
   runNext: async () => {
     if (get().running) return
+    if (get().paused) return
     // 会话忙（starting/running/finalizing）时不能启动新任务，等 build-finished 事件再次触发
     if (useBuildSessionStore.getState().isBusy()) return
     const next = get().items.find((item) => item.status === 'waiting')
@@ -166,6 +257,21 @@ export const useBuildQueueStore = create<BuildQueueState>((set, get) => ({
     }
   },
 }))
+
+// 持久化队列（重启恢复等待项与暂停状态）；运行中的任务在读取时重置为等待中
+if (typeof localStorage !== 'undefined') {
+  useBuildQueueStore.subscribe((state, previous) => {
+    if (state.items === previous.items && state.paused === previous.paused) return
+    try {
+      localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify({items: state.items, paused: state.paused} satisfies PersistedQueue),
+      )
+    } catch {
+      // localStorage 不可用/配额满时忽略，不影响当前会话
+    }
+  })
+}
 
 // 构建结束时自动调度下一个队列项（状态机 status 离开 RUNNING 即代表会话收尾）
 useBuildSessionStore.subscribe((state, previous) => {

@@ -7,6 +7,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  GitCompare,
   History,
   Loader2,
   MapPin,
@@ -29,16 +30,18 @@ import {Input} from '@/components/ui/input'
 import {MonoText} from '@/components/ui/mono-text'
 import {StatusPill} from '@/components/ui/status-pill'
 import {Tabs, TabsContent, TabsList, TabsTrigger} from '@/components/ui/tabs'
-import {api} from '@/services/tauri-api'
+import {api, selectLocalFile} from '@/services/tauri-api'
 import {describeError, notifyError, notifyInfo, notifySuccess} from '@/store/useFeedbackStore'
 import type {
   BuildArtifact,
+  JarArchiveDiff,
   JarBackupInfo,
   JarEntryContent,
   JarInspection,
 } from '@/types/domain'
 import {formatBytes} from '@/utils/buildStats'
 import {copyText} from '@/utils/clipboard'
+import {diffTextLines} from '@/utils/textDiff'
 import {isJarEntryEditable} from '@/utils/jarEntryEdit'
 import {
   buildJarTree,
@@ -108,6 +111,12 @@ export function JarInspectorDialog({
   const [backups, setBackups] = useState<JarBackupInfo[]>([])
   const [backupsLoading, setBackupsLoading] = useState(false)
   const [backupsError, setBackupsError] = useState<string>()
+
+  const [compareOpen, setCompareOpen] = useState(false)
+  const [compareLoading, setCompareLoading] = useState(false)
+  const [compareError, setCompareError] = useState<string>()
+  const [compareResult, setCompareResult] = useState<JarArchiveDiff>()
+  const [compareEntryName, setCompareEntryName] = useState<string>()
 
   useEffect(() => {
     if (!open || !artifact) return
@@ -433,6 +442,47 @@ export function JarInspectorDialog({
       )
     : undefined
 
+  const startCompare = async () => {
+    if (!inspection) return
+    try {
+      const otherPath = await selectLocalFile('选择要对比的归档文件')
+      if (!otherPath) return
+      setCompareOpen(true)
+      setCompareLoading(true)
+      setCompareError(undefined)
+      setCompareResult(undefined)
+      setCompareEntryName(undefined)
+      const result = await api.diffJarArchives(inspection.path, otherPath)
+      setCompareResult(result)
+      const first =
+        result.changed.find((entry) => entry.isText)
+        ?? result.added.find((entry) => entry.isText)
+        ?? result.removed.find((entry) => entry.isText)
+        ?? result.changed[0]
+        ?? result.added[0]
+        ?? result.removed[0]
+      setCompareEntryName(first?.name)
+    } catch (err) {
+      setCompareError(describeError(err))
+      setCompareOpen(true)
+    } finally {
+      setCompareLoading(false)
+    }
+  }
+
+  const compareEntries = compareResult
+    ? [
+        ...compareResult.changed.map((entry) => ({entry, kind: 'changed' as const})),
+        ...compareResult.added.map((entry) => ({entry, kind: 'added' as const})),
+        ...compareResult.removed.map((entry) => ({entry, kind: 'removed' as const})),
+      ]
+    : []
+  const compareSelected = compareEntries.find((item) => item.entry.name === compareEntryName)
+  const compareEntry = compareSelected?.entry
+  const compareLineDiff = compareEntry?.isText
+    ? diffTextLines(compareEntry.contentBefore ?? '', compareEntry.contentAfter ?? '')
+    : undefined
+
   return (
     <>
       <Dialog open={open} onOpenChange={handleDialogOpenChange}>
@@ -450,6 +500,15 @@ export function JarInspectorDialog({
                 {compressionRatio !== undefined ? (
                   <StatusPill tone="success">解压后约 {compressionRatio}%</StatusPill>
                 ) : null}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="ml-auto h-7 gap-1.5"
+                  onClick={() => void startCompare()}
+                >
+                  <GitCompare className="size-3.5" />
+                  对比归档
+                </Button>
               </>
             ) : null}
           </DialogTitle>
@@ -857,6 +916,126 @@ export function JarInspectorDialog({
           )}
         </div>
       </DialogContent>
+      </Dialog>
+
+      <Dialog open={compareOpen} onOpenChange={setCompareOpen}>
+        <DialogContent className="flex h-[80vh] max-w-[88vw] flex-col p-0">
+          <DialogHeader className="border-b border-[var(--border)] px-5 py-3">
+            <DialogTitle className="flex items-center gap-2">
+              <GitCompare className="size-4" />
+              归档对比
+            </DialogTitle>
+          </DialogHeader>
+          <div className="min-h-0 flex-1 p-3">
+            {compareLoading ? (
+              <div className="flex h-full items-center justify-center text-[13px] text-[var(--muted-foreground)]">
+                正在对比归档内容…
+              </div>
+            ) : compareError ? (
+              <div className="rounded-[var(--radius)] border border-[var(--error)]/30 bg-[var(--error)]/5 px-3 py-2 text-[13px] text-[var(--error)]">
+                {compareError}
+              </div>
+            ) : compareResult ? (
+              <div className="flex h-full min-h-0 gap-3">
+                <div className="flex w-80 shrink-0 flex-col gap-2">
+                  <div className="flex flex-wrap gap-1.5">
+                    <StatusPill tone="info">变更 {compareResult.changed.length}</StatusPill>
+                    <StatusPill tone="success">新增 {compareResult.added.length}</StatusPill>
+                    <StatusPill tone="error">移除 {compareResult.removed.length}</StatusPill>
+                    <StatusPill>未变 {compareResult.unchangedCount}</StatusPill>
+                  </div>
+                  {compareResult.truncated ? (
+                    <span className="text-[11px] text-[var(--warning)]">
+                      归档条目过多或文本条目超出预览额度，仅展示部分内容。
+                    </span>
+                  ) : null}
+                  {compareEntries.length === 0 ? (
+                    <div className="flex min-h-24 items-center justify-center text-[12px] text-[var(--muted-foreground)]">
+                      两个归档条目完全一致
+                    </div>
+                  ) : (
+                    <ul className="m-0 min-h-0 flex-1 list-none overflow-y-auto rounded-[var(--radius-md)] border border-[var(--border)] p-0">
+                      {compareEntries.slice(0, 500).map(({entry, kind}) => (
+                        <li key={`${kind}-${entry.name}`} className="border-b border-[var(--border)] last:border-b-0">
+                          <button
+                            type="button"
+                            className={`flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-[12px] transition-colors hover:bg-[var(--accent)] ${
+                              compareEntryName === entry.name ? 'bg-[var(--accent)]' : ''
+                            }`}
+                            onClick={() => setCompareEntryName(entry.name)}
+                          >
+                            <StatusPill
+                              tone={kind === 'added' ? 'success' : kind === 'removed' ? 'error' : 'warning'}
+                            >
+                              {kind === 'added' ? '新增' : kind === 'removed' ? '移除' : '变更'}
+                            </StatusPill>
+                            <span className="min-w-0 flex-1 truncate font-[family-name:var(--font-mono)]" title={entry.name}>
+                              {entry.name}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+                <div className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-[var(--radius-md)] border border-[var(--console-border)] bg-[var(--console-bg)]">
+                  {compareEntry ? (
+                    <>
+                      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--console-border)] px-3 py-2">
+                        <span className="min-w-0 flex-1 truncate font-[family-name:var(--font-mono)] text-[12px] text-[var(--console-text)]" title={compareEntry.name}>
+                          {compareEntry.name}
+                        </span>
+                        {compareEntry.sizeBefore !== undefined ? (
+                          <StatusPill>{formatBytes(compareEntry.sizeBefore)}</StatusPill>
+                        ) : null}
+                        {compareEntry.sizeAfter !== undefined ? (
+                          <>
+                            <span className="text-[11px] text-[var(--console-muted)]">→</span>
+                            <StatusPill>{formatBytes(compareEntry.sizeAfter)}</StatusPill>
+                          </>
+                        ) : null}
+                      </div>
+                      {compareEntry.isText && compareLineDiff ? (
+                        <div className="min-h-0 flex-1 overflow-auto p-2 font-[family-name:var(--font-mono)] text-[11px] leading-5">
+                          {compareLineDiff.lines.map((line, index) => (
+                            <div
+                              key={index}
+                              className={
+                                line.kind === 'add'
+                                  ? 'whitespace-pre-wrap break-all bg-[var(--success)]/10 px-1 text-[var(--success)]'
+                                  : line.kind === 'remove'
+                                    ? 'whitespace-pre-wrap break-all bg-[var(--error)]/10 px-1 text-[var(--error)]'
+                                    : 'whitespace-pre-wrap break-all px-1 text-[var(--console-text)]'
+                              }
+                            >
+                              <span className="select-none opacity-60">
+                                {line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '}
+                              </span>{' '}
+                              {line.text}
+                            </div>
+                          ))}
+                          {compareLineDiff.truncated ? (
+                            <div className="mt-2 text-[11px] text-[var(--warning)]">
+                              文本较长，仅对比前 400 行。
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <div className="flex flex-1 items-center justify-center text-[12px] text-[var(--console-muted)]">
+                          二进制条目或内容未加载，仅展示大小变化
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="flex h-full items-center justify-center text-[12px] text-[var(--console-muted)]">
+                      选择左侧条目查看内容差异
+                    </div>
+                  )}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        </DialogContent>
       </Dialog>
 
       <Dialog

@@ -16,6 +16,18 @@ pub struct EnvironmentSettings {
     pub jdk_registry: Vec<JdkEntry>,
     #[serde(default)]
     pub max_concurrent_builds: Option<u32>,
+    /// 构建历史保留条数（默认 100）
+    #[serde(default)]
+    pub history_limit: Option<u32>,
+    /// 应用日志保留天数（默认 30）
+    #[serde(default)]
+    pub log_retention_days: Option<u32>,
+    /// 构建日志保留数量（默认 200）
+    #[serde(default)]
+    pub build_log_limit: Option<u32>,
+    /// 旧产物清理阈值天数（默认 30，用于手动清理）
+    #[serde(default)]
+    pub artifact_retention_days: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

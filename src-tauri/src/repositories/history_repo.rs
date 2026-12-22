@@ -34,11 +34,17 @@ pub fn list(app: &AppHandle) -> AppResult<Vec<BuildHistoryRecord>> {
 }
 
 pub fn save(app: &AppHandle, record: BuildHistoryRecord) -> AppResult<()> {
+    // 历史保留条数可在设置中配置；读取失败回退默认 100
+    let history_limit = crate::repositories::settings_repo::load(app)
+        .ok()
+        .and_then(|settings| settings.history_limit)
+        .map(|limit| limit.clamp(10, 1000) as i64)
+        .unwrap_or(100);
     let mut connection = open_database(app)?;
     let payload =
         serde_json::to_string(&record).map_err(|error| format!("无法序列化构建历史：{}", error))?;
 
-    // 写入与“仅保留最近 100 条”必须同事务，否则中途失败会留下超限数据
+    // 写入与按保留条数清理必须同事务，否则中途失败会留下超限数据
     let transaction = connection
         .transaction()
         .map_err(|error| format!("无法开启构建历史事务：{}", error))?;
@@ -63,10 +69,10 @@ pub fn save(app: &AppHandle, record: BuildHistoryRecord) -> AppResult<()> {
             WHERE id NOT IN (
                 SELECT id FROM build_history
                 ORDER BY created_at DESC
-                LIMIT 100
+                LIMIT ?1
             )
             "#,
-            [],
+            params![history_limit],
         )
         .map_err(|error| format!("无法清理构建历史：{}", error))?;
 

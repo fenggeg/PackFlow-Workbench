@@ -1,7 +1,12 @@
 import {create} from 'zustand'
 import {listen} from '@tauri-apps/api/event'
 import {api, isTauriRuntime} from '@/services/tauri-api'
-import type {ConflictScanProgress, DependencyConflictResult} from '@/types/domain'
+import type {
+  ConflictScanProgress,
+  DependencyConflictResult,
+  DependencySnapshot,
+} from '@/types/domain'
+import {diffDependencySnapshots, type DependencyDiff} from '@/utils/dependencyDiff'
 import {getErrorMessage} from '@/utils/errors'
 import {notifyError, notifyInfo} from './useFeedbackStore'
 
@@ -12,9 +17,57 @@ interface DependencyState {
   result?: DependencyConflictResult
   error?: string
   scannedRootPath?: string
+  /** 各项目最近一次扫描保存的依赖基线 */
+  snapshots: Record<string, DependencySnapshot>
+  /** 本次扫描相对上次基线的变化 */
+  diff?: DependencyDiff
+  /** 本次扫描前是否存在可对比的基线 */
+  baselineAvailable: boolean
   startScan: (rootPath: string) => Promise<void>
   cancelScan: () => void
+  clearBaseline: () => void
   clear: () => void
+}
+
+const SNAPSHOT_STORAGE_KEY = 'packflow-dependency-snapshots-v1'
+
+const loadSnapshots = (): Record<string, DependencySnapshot> => {
+  if (typeof localStorage === 'undefined') return {}
+  try {
+    const raw = localStorage.getItem(SNAPSHOT_STORAGE_KEY)
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object') return {}
+    const result: Record<string, DependencySnapshot> = {}
+    for (const [rootPath, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue
+      const entries = (value as {entries?: unknown}).entries
+      if (!Array.isArray(entries)) continue
+      result[rootPath] = {
+        entries: entries.filter(
+          (entry): entry is DependencySnapshot['entries'][number] =>
+            Boolean(entry)
+            && typeof entry === 'object'
+            && typeof (entry as {moduleId?: unknown}).moduleId === 'string'
+            && typeof (entry as {groupId?: unknown}).groupId === 'string'
+            && typeof (entry as {artifactId?: unknown}).artifactId === 'string'
+            && typeof (entry as {version?: unknown}).version === 'string',
+        ),
+      }
+    }
+    return result
+  } catch {
+    return {}
+  }
+}
+
+const saveSnapshots = (snapshots: Record<string, DependencySnapshot>) => {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.setItem(SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshots))
+  } catch {
+    // localStorage 不可用时只保留内存中的基线
+  }
 }
 
 /**
@@ -51,6 +104,8 @@ const ensureProgressListener = async () => {
 export const useDependencyStore = create<DependencyState>((set, get) => ({
   scanning: false,
   elapsed: 0,
+  snapshots: loadSnapshots(),
+  baselineAvailable: false,
 
   startScan: async (rootPath: string) => {
     if (get().scanning) return
@@ -63,6 +118,8 @@ export const useDependencyStore = create<DependencyState>((set, get) => ({
       progress: undefined,
       result: undefined,
       error: undefined,
+      diff: undefined,
+      baselineAvailable: false,
       scannedRootPath: rootPath,
     })
 
@@ -77,7 +134,19 @@ export const useDependencyStore = create<DependencyState>((set, get) => ({
     try {
       const data = await api.detectDependencyConflicts(rootPath)
       if (token !== activeToken) return
-      set({result: data, scanning: false})
+      let diff: DependencyDiff | undefined
+      let baselineAvailable = false
+      if (data.snapshot) {
+        const previous = get().snapshots[rootPath]
+        if (previous) {
+          diff = diffDependencySnapshots(previous, data.snapshot)
+          baselineAvailable = true
+        }
+        const snapshots = {...get().snapshots, [rootPath]: data.snapshot}
+        set({snapshots})
+        saveSnapshots(snapshots)
+      }
+      set({result: data, diff, baselineAvailable, scanning: false})
       if (!data.hasConflicts) {
         notifyInfo('未发现依赖冲突')
       }
@@ -113,9 +182,26 @@ export const useDependencyStore = create<DependencyState>((set, get) => ({
       })
   },
 
+  clearBaseline: () => {
+    const rootPath = get().scannedRootPath
+    if (!rootPath) return
+    const snapshots = {...get().snapshots}
+    delete snapshots[rootPath]
+    set({snapshots, diff: undefined, baselineAvailable: false})
+    saveSnapshots(snapshots)
+  },
+
   clear: () => {
     activeToken += 1
     stopElapsedTimer()
-    set({scanning: false, elapsed: 0, progress: undefined, result: undefined, error: undefined})
+    set({
+      scanning: false,
+      elapsed: 0,
+      progress: undefined,
+      result: undefined,
+      error: undefined,
+      diff: undefined,
+      baselineAvailable: false,
+    })
   },
 }))

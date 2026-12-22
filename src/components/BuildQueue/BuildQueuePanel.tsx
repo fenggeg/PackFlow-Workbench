@@ -1,4 +1,4 @@
-import {ListOrdered, Plus, Trash2, X} from 'lucide-react'
+import {GripVertical, ListOrdered, Pause, Play, Plus, RotateCcw, Trash2, X} from 'lucide-react'
 import {useState} from 'react'
 import {Button} from '@/components/ui/button'
 import {Card, CardContent, CardHeader, CardTitle} from '@/components/ui/card'
@@ -14,6 +14,7 @@ import {StatusPill} from '@/components/ui/status-pill'
 import {Tooltip, TooltipContent, TooltipTrigger} from '@/components/ui/tooltip'
 import {useEnvironmentStore} from '@/store/useEnvironmentStore'
 import {useAppStore} from '@/store/useAppStore'
+import {useBuildSessionStore} from '@/store/useBuildSessionStore'
 import {type QueueItemStatus, useBuildQueueStore} from '@/store/useBuildQueueStore'
 import {formatDuration} from '@/utils/buildStats'
 
@@ -45,11 +46,20 @@ export function BuildQueuePanel() {
   const enqueueCurrent = useBuildQueueStore((state) => state.enqueueCurrent)
   const enqueueProjects = useBuildQueueStore((state) => state.enqueueProjects)
   const removeItem = useBuildQueueStore((state) => state.removeItem)
+  const reorderItem = useBuildQueueStore((state) => state.reorderItem)
+  const retryItem = useBuildQueueStore((state) => state.retryItem)
+  const paused = useBuildQueueStore((state) => state.paused)
+  const pauseQueue = useBuildQueueStore((state) => state.pauseQueue)
+  const resumeQueue = useBuildQueueStore((state) => state.resumeQueue)
   const clearFinished = useBuildQueueStore((state) => state.clearFinished)
   const savedProjectPaths = useEnvironmentStore((state) => state.savedProjectPaths)
   const project = useAppStore((state) => state.project)
+  const sessionBusy = useBuildSessionStore(
+    (state) => state.phase !== 'idle' && state.phase !== 'done',
+  )
   const [pickerOpen, setPickerOpen] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
+  const [draggingId, setDraggingId] = useState<string | null>(null)
 
   const waitingCount = items.filter((item) => item.status === 'waiting').length
   const finishedCount = items.length - waitingCount - items.filter((item) => item.status === 'running').length
@@ -70,8 +80,35 @@ export function BuildQueuePanel() {
               等待 {waitingCount} / 共 {items.length}
             </StatusPill>
           ) : null}
+          {paused ? <StatusPill tone="warning">已暂停</StatusPill> : null}
         </div>
         <div className="flex items-center gap-1.5">
+          {items.length > 0 && waitingCount > 0 && !paused && !sessionBusy ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              className="h-7 gap-1.5"
+              onClick={resumeQueue}
+            >
+              <Play className="size-3.5" />
+              开始调度
+            </Button>
+          ) : null}
+          {items.length > 0 ? (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  variant="secondary"
+                  size="iconSm"
+                  aria-label={paused ? '继续队列' : '暂停队列'}
+                  onClick={() => (paused ? resumeQueue() : pauseQueue())}
+                >
+                  {paused ? <Play /> : <Pause />}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>{paused ? '继续队列' : '暂停队列（当前构建不受影响）'}</TooltipContent>
+            </Tooltip>
+          ) : null}
           <Button
             variant="secondary"
             size="sm"
@@ -123,7 +160,35 @@ export function BuildQueuePanel() {
         ) : (
           <ul className="m-0 flex list-none flex-col divide-y divide-[var(--border)] p-0">
             {items.map((item) => (
-              <li key={item.id} className="flex items-center gap-2 py-2">
+              <li
+                key={item.id}
+                className={`flex items-center gap-2 py-2 transition-opacity ${draggingId === item.id ? 'opacity-50' : ''}`}
+                draggable={item.status !== 'running'}
+                onDragStart={(event) => {
+                  if (item.status === 'running') return
+                  setDraggingId(item.id)
+                  event.dataTransfer.effectAllowed = 'move'
+                  event.dataTransfer.setData('text/plain', item.id)
+                }}
+                onDragEnd={() => setDraggingId(null)}
+                onDragOver={(event) => {
+                  if (draggingId && draggingId !== item.id) event.preventDefault()
+                }}
+                onDrop={(event) => {
+                  event.preventDefault()
+                  const draggedId = event.dataTransfer.getData('text/plain') || draggingId
+                  if (draggedId && draggedId !== item.id) {
+                    reorderItem(draggedId, item.id)
+                  }
+                  setDraggingId(null)
+                }}
+              >
+                <span
+                  className={item.status === 'running' ? 'shrink-0 text-[var(--border-strong)]' : 'shrink-0 cursor-grab text-[var(--muted-foreground)]'}
+                  title={item.status === 'running' ? '运行中的任务不可拖动' : '拖动调整顺序'}
+                >
+                  <GripVertical className="size-3.5" />
+                </span>
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[13px] font-medium" title={item.projectRoot}>
                     {item.label}
@@ -138,6 +203,17 @@ export function BuildQueuePanel() {
                   </span>
                 ) : null}
                 <StatusPill tone={statusTone[item.status]}>{statusText[item.status]}</StatusPill>
+                {item.status === 'failed' || item.status === 'cancelled' ? (
+                  <Button
+                    variant="ghost"
+                    size="iconSm"
+                    aria-label="重试该项"
+                    title="重试该项"
+                    onClick={() => retryItem(item.id)}
+                  >
+                    <RotateCcw />
+                  </Button>
+                ) : null}
                 <Button
                   variant="ghost"
                   size="iconSm"

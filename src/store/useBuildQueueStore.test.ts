@@ -33,7 +33,7 @@ const waitFor = async (predicate: () => boolean) => {
 
 const resetStores = () => {
   // 先清队列再重置会话：status 离开 RUNNING 会触发自动调度订阅
-  useBuildQueueStore.setState({items: [], running: false})
+  useBuildQueueStore.setState({items: [], running: false, paused: false})
   useBuildSessionStore.getState().reset()
 }
 
@@ -278,5 +278,46 @@ describe('useBuildQueueStore', () => {
     expect(items[0].status).toBe('running')
     expect(items[1].status).toBe('waiting')
     expect(startBuild).toHaveBeenCalledTimes(1)
+  })
+
+  it('暂停队列后不会自动启动等待项，继续后恢复调度', async () => {
+    injectItems([makeItem('D:\\proj\\a')])
+    const startBuild = useAppStore.getState().startBuild as ReturnType<typeof vi.fn>
+
+    useBuildQueueStore.getState().pauseQueue()
+    await useBuildQueueStore.getState().runNext()
+    expect(startBuild).not.toHaveBeenCalled()
+
+    useBuildQueueStore.getState().resumeQueue()
+    await waitFor(() => startBuild.mock.calls.length === 1)
+    expect(startBuild).toHaveBeenCalledTimes(1)
+  })
+
+  it('重试失败项会重置为等待并重新调度', async () => {
+    injectItems([makeItem('D:\\proj\\a', {status: 'failed', durationMs: 1200})])
+    const startBuild = useAppStore.getState().startBuild as ReturnType<typeof vi.fn>
+
+    useBuildQueueStore.getState().retryItem(useBuildQueueStore.getState().items[0].id)
+    await waitFor(() => startBuild.mock.calls.length === 1)
+
+    expect(startBuild).toHaveBeenCalledTimes(1)
+    expect(useBuildQueueStore.getState().items[0].status).toBe('running')
+  })
+
+  it('拖动重排等待项顺序且不移动运行中任务', () => {
+    injectItems([
+      makeItem('D:\\proj\\a', {id: 'a'}),
+      makeItem('D:\\proj\\b', {id: 'b'}),
+      makeItem('D:\\proj\\c', {id: 'c'}),
+    ])
+    useBuildQueueStore.getState().reorderItem('c', 'a')
+    expect(useBuildQueueStore.getState().items.map((item) => item.id)).toEqual(['c', 'a', 'b'])
+
+    injectItems([
+      makeItem('D:\\proj\\a', {id: 'a', status: 'running'}),
+      makeItem('D:\\proj\\b', {id: 'b'}),
+    ])
+    useBuildQueueStore.getState().reorderItem('b', 'a')
+    expect(useBuildQueueStore.getState().items.map((item) => item.id)).toEqual(['a', 'b'])
   })
 })

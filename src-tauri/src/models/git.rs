@@ -49,3 +49,14 @@ pub struct GitSwitchBranchResult {
     pub output: String,
     pub status: GitRepositoryStatus,
 }
+
+/// 构建启动时记录的 Git 快照，用于把构建历史与代码版本关联起来
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitBuildSnapshot {
+    pub is_repo: bool,
+    pub branch: Option<String>,
+    pub commit_hash: Option<String>,
+    pub short_hash: Option<String>,
+    pub subject: Option<String>,
+}
