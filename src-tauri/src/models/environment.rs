@@ -4,7 +4,6 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentSettings {
-    pub active_profile_id: Option<String>,
     #[serde(default)]
     pub profiles: Vec<EnvironmentProfile>,
     pub last_project_path: Option<String>,

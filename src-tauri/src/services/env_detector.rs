@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ pub fn detect_environment(
     jdk_requirement: Option<JdkRequirement>,
 ) -> BuildEnvironment {
     let mut errors = Vec::new();
-    // 优先查找项目专属绑定方案，再 fallback 到全局 active_profile_id
+    // 环境方案按项目绑定：未绑定的项目一律自动识别，不继承其他项目的手动选择
     let active_profile = resolve_active_profile(root_path, &settings);
     let (java_home, java_path, java_source, matched_jdk_id) = resolve_java_with_registry(
         active_profile.and_then(|profile| profile.java_home.as_deref()),
@@ -140,35 +140,28 @@ pub fn detect_environment(
     }
 }
 
-/// 解析当前生效的环境方案：
-/// 1. 优先查找 project_profile_bindings[root_path] 项目专属绑定
-/// 2. 若无绑定，fallback 到全局 active_profile_id
-/// 3. 若都没有，返回 None（走自动识别）
+/// 解析当前生效的环境方案：仅使用 project_profile_bindings 中的项目专属绑定。
+/// 未绑定项目返回 None（走自动识别），避免把某个项目的手动设置泄漏给新项目。
 fn resolve_active_profile<'a>(
     root_path: &str,
     settings: &'a EnvironmentSettings,
 ) -> Option<&'a crate::models::environment::EnvironmentProfile> {
     let trimmed = root_path.trim();
-    // 项目专属绑定优先。key 先规范化再比较：
-    // 否则「D:\repo\」与「D:/repo」、「d:\repo」会视为不同项目，绑定静默失效。
-    if !trimmed.is_empty() {
-        let key = normalize_project_key(trimmed);
-        let profile_id = settings
-            .project_profile_bindings
-            .iter()
-            .find(|(path, _)| normalize_project_key(path).eq_ignore_ascii_case(&key))
-            .map(|(_, id)| id.clone());
-        if let Some(profile_id) = profile_id {
-            if let Some(profile) = settings.profiles.iter().find(|p| p.id == profile_id) {
-                return Some(profile);
-            }
-        }
+    if trimmed.is_empty() {
+        return None;
     }
-    // fallback 全局 active_profile_id
+    // key 先规范化再比较：
+    // 否则「D:\repo\」与「D:/repo」、「d:\repo」会视为不同项目，绑定静默失效。
+    let key = normalize_project_key(trimmed);
+    let profile_id = settings
+        .project_profile_bindings
+        .iter()
+        .find(|(path, _)| normalize_project_key(path).eq_ignore_ascii_case(&key))
+        .map(|(_, id)| id.clone())?;
     settings
-        .active_profile_id
-        .as_deref()
-        .and_then(|profile_id| settings.profiles.iter().find(|p| p.id == profile_id))
+        .profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
 }
 
 /// 项目路径 key 规范化：统一分隔符方向、去掉结尾分隔符，便于大小写不敏感比较
@@ -177,48 +170,55 @@ pub fn normalize_project_key(path: &str) -> String {
     normalized.trim_end_matches('\\').to_string()
 }
 
-fn resolve_java(saved: Option<&str>) -> (Option<String>, Option<String>, EnvironmentSource) {
-    let from_saved = saved.and_then(|path| normalize_java_path(PathBuf::from(path)));
-    let from_java_home = env::var("JAVA_HOME")
-        .ok()
-        .and_then(|path| normalize_java_path(PathBuf::from(path)));
-    let from_path = first_where("java").and_then(|path| normalize_java_path(PathBuf::from(path)));
-
-    let (resolved, source) = if let Some(value) = from_saved {
-        (Some(value), EnvironmentSource::Manual)
-    } else if let Some(value) = from_java_home {
-        (Some(value), EnvironmentSource::Auto)
-    } else if let Some(value) = from_path {
-        (Some(value), EnvironmentSource::Auto)
-    } else {
-        (None, EnvironmentSource::Missing)
-    };
-
-    match resolved {
-        Some((home, executable)) => (
-            Some(path_to_string(home)),
-            Some(path_to_string(executable)),
-            source,
-        ),
-        None => (None, None, source),
+/// 自动识别 JDK：Scoop 安装优先，其次注册表默认、JAVA_HOME、PATH。
+fn resolve_java_from_system() -> Option<(String, String)> {
+    if let Ok(java_home) = env::var("JAVA_HOME") {
+        let value = java_home.trim();
+        if !value.is_empty() {
+            if let Some((home, java_exe)) = normalize_java_path(PathBuf::from(value)) {
+                return Some((path_to_string(home), path_to_string(java_exe)));
+            }
+        }
     }
+    first_where("java")
+        .and_then(|path| normalize_java_path(PathBuf::from(path)))
+        .map(|(home, java_exe)| (path_to_string(home), path_to_string(java_exe)))
 }
 
-/// 扩展的 JDK 解析：profile.javaHome → registry 匹配 → registry 默认 → JAVA_HOME → PATH → Missing
+/// 扩展的 JDK 解析：profile.javaHome → Scoop 自动识别 → registry 匹配 → registry 默认 → JAVA_HOME → PATH → Missing
 fn resolve_java_with_registry(
     saved: Option<&str>,
     registry: &[JdkEntry],
     jdk_requirement: Option<&JdkRequirement>,
 ) -> (Option<String>, Option<String>, EnvironmentSource, Option<String>) {
-    // 1. 优先用 profile 中手工指定的 javaHome
-    let (home, path, source) = resolve_java(saved);
-    if source == EnvironmentSource::Manual && home.is_some() {
-        return (home, path, source, None);
+    // 1. 项目 profile 中手工指定的 JDK 永远最优先
+    if let Some(saved) = saved {
+        if let Some((home, java_exe)) = normalize_java_path(PathBuf::from(saved)) {
+            return (
+                Some(path_to_string(home)),
+                Some(path_to_string(java_exe)),
+                EnvironmentSource::Manual,
+                None,
+            );
+        }
     }
 
-    // 2. 尝试从注册表匹配
-    if !registry.is_empty() {
-        // 2a. 有 JDK 需求时，尝试精确匹配
+    // 2. 自动识别：优先使用 Scoop 中安装的 JDK
+    let scoop_jdks = scoop_jdk_candidates();
+    let required_major = jdk_requirement.and_then(|requirement| requirement.resolved_major);
+
+    if let Some(required) = required_major {
+        // 2a. 有 JDK 需求时，先找满足要求的 Scoop JDK
+        if let Some(candidate) = select_scoop_jdk_for_major(&scoop_jdks, required) {
+            let matched_jdk_id = registry_id_for_path(registry, &candidate.home);
+            return (
+                Some(candidate.home.clone()),
+                Some(candidate.java_exe.clone()),
+                EnvironmentSource::Auto,
+                matched_jdk_id,
+            );
+        }
+        // 2b. Scoop 未命中需求时，再按注册表匹配
         if let Some(requirement) = jdk_requirement {
             if let Some(matched) = match_jdk_for_requirement(requirement, registry) {
                 if let Some((jdk_home, java_exe)) = resolve_jdk_entry_path(&matched) {
@@ -231,23 +231,45 @@ fn resolve_java_with_registry(
                 }
             }
         }
-        // 2b. 使用注册表中的默认 JDK
-        if let Some(default_jdk) = registry.iter().find(|e| e.is_default) {
-            if let Some((jdk_home, java_exe)) = resolve_jdk_entry_path(default_jdk) {
-                return (
-                    Some(jdk_home),
-                    Some(java_exe),
-                    EnvironmentSource::Auto,
-                    Some(default_jdk.id.clone()),
-                );
-            }
+    } else if let Some(candidate) = scoop_jdks.first() {
+        // 2c. 无 JDK 需求时，Scoop JDK 直接优先于注册表默认 / JAVA_HOME / PATH
+        let matched_jdk_id = registry_id_for_path(registry, &candidate.home);
+        return (
+            Some(candidate.home.clone()),
+            Some(candidate.java_exe.clone()),
+            EnvironmentSource::Auto,
+            matched_jdk_id,
+        );
+    }
+
+    // 3. 使用注册表中的默认 JDK
+    if let Some(default_jdk) = registry.iter().find(|entry| entry.is_default) {
+        if let Some((jdk_home, java_exe)) = resolve_jdk_entry_path(default_jdk) {
+            return (
+                Some(jdk_home),
+                Some(java_exe),
+                EnvironmentSource::Auto,
+                Some(default_jdk.id.clone()),
+            );
         }
     }
 
-    // 3. fallback: JAVA_HOME → PATH
-    if home.is_some() {
-        return (home, path, source, None);
+    // 4. 系统 JAVA_HOME → PATH
+    if let Some((home, java_exe)) = resolve_java_from_system() {
+        return (Some(home), Some(java_exe), EnvironmentSource::Auto, None);
     }
+
+    // 5. 需求版本没有匹配项，但系统里只有 Scoop JDK 时仍优先使用它
+    if let Some(candidate) = scoop_jdks.first() {
+        let matched_jdk_id = registry_id_for_path(registry, &candidate.home);
+        return (
+            Some(candidate.home.clone()),
+            Some(candidate.java_exe.clone()),
+            EnvironmentSource::Auto,
+            matched_jdk_id,
+        );
+    }
+
     (None, None, EnvironmentSource::Missing, None)
 }
 
@@ -282,6 +304,191 @@ fn resolve_jdk_entry_path(entry: &JdkEntry) -> Option<(String, String)> {
         return Some((path_to_string(&home), path_to_string(&direct_java)));
     }
     None
+}
+
+/// 单个 Scoop JDK 候选
+#[derive(Debug, Clone)]
+struct ScoopJdkCandidate {
+    home: String,
+    java_exe: String,
+    major: Option<u32>,
+}
+
+/// Scoop 的 apps 目录：优先 SCOOP 环境变量，其次 ~/scoop，再考虑全局安装
+fn scoop_apps_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(scoop) = env::var("SCOOP") {
+        let value = scoop.trim();
+        if !value.is_empty() {
+            push_scoop_apps_dir(&mut dirs, PathBuf::from(value));
+        }
+    }
+    if let Some(home) = user_home() {
+        push_scoop_apps_dir(&mut dirs, home.join("scoop"));
+    }
+    if let Ok(global) = env::var("SCOOP_GLOBAL") {
+        let value = global.trim();
+        if !value.is_empty() {
+            push_scoop_apps_dir(&mut dirs, PathBuf::from(value));
+        }
+    }
+    if let Ok(program_data) = env::var("ProgramData") {
+        let value = program_data.trim();
+        if !value.is_empty() {
+            push_scoop_apps_dir(&mut dirs, PathBuf::from(value).join("scoop"));
+        }
+    }
+    dirs
+}
+
+fn push_scoop_apps_dir(dirs: &mut Vec<PathBuf>, root: PathBuf) {
+    let apps_dir = if root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("apps"))
+    {
+        root
+    } else {
+        root.join("apps")
+    };
+    if !apps_dir.is_dir() {
+        return;
+    }
+    let key = normalized_path_string(&apps_dir.to_string_lossy());
+    if dirs
+        .iter()
+        .any(|item| normalized_path_string(&item.to_string_lossy()) == key)
+    {
+        return;
+    }
+    dirs.push(apps_dir);
+}
+
+/// 列出 Scoop apps 下的应用目录，preferred 中的名称排在最前，其余按名称排序
+fn sorted_scoop_app_dirs(apps_dir: &Path, preferred: &[&str]) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(apps_dir) else {
+        return Vec::new();
+    };
+    let mut apps: Vec<(usize, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            let rank = preferred
+                .iter()
+                .position(|item| *item == name.as_str())
+                .unwrap_or(preferred.len());
+            Some((rank, name, path))
+        })
+        .collect();
+    apps.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+    apps.into_iter().map(|(_, _, path)| path).collect()
+}
+
+fn scoop_jdk_candidates() -> Vec<ScoopJdkCandidate> {
+    scoop_jdk_candidates_in(&scoop_apps_dirs())
+}
+
+fn scoop_jdk_candidates_in(apps_dirs: &[PathBuf]) -> Vec<ScoopJdkCandidate> {
+    let mut candidates = Vec::new();
+    let mut seen = Vec::new();
+    for apps_dir in apps_dirs {
+        for app_dir in sorted_scoop_app_dirs(apps_dir, &["openjdk", "java"]) {
+            let current = app_dir.join("current");
+            let java_exe = current.join("bin").join("java.exe");
+            let javac_exe = current.join("bin").join("javac.exe");
+            // 只接受带编译器的 JDK，排除 JRE
+            if !java_exe.is_file() || !javac_exe.is_file() {
+                continue;
+            }
+            let key = normalized_path_string(&current.to_string_lossy());
+            if seen.contains(&key) {
+                continue;
+            }
+            let home = path_to_string(&current);
+            let major = read_jdk_major(&current, &java_exe);
+            seen.push(key);
+            candidates.push(ScoopJdkCandidate {
+                home,
+                java_exe: path_to_string(&java_exe),
+                major,
+            });
+        }
+    }
+    candidates
+}
+
+/// 读取 JDK release 文件（失败时回退执行 java -version）判断主版本
+fn read_jdk_major(jdk_home: &Path, java_exe: &Path) -> Option<u32> {
+    if let Ok(content) = fs::read_to_string(jdk_home.join("release")) {
+        for line in content.lines() {
+            let line = line.trim();
+            if let Some(value) = line.strip_prefix("JAVA_VERSION=") {
+                let value = value.trim().trim_matches('"');
+                if let Some(major) = crate::services::pom_parser::parse_java_major(value) {
+                    return Some(major);
+                }
+            }
+        }
+    }
+    let version = run_version(&path_to_string(java_exe), &["-version"])?;
+    let spec = version.split('"').nth(1).unwrap_or(version.as_str());
+    crate::services::pom_parser::parse_java_major(spec)
+}
+
+fn select_scoop_jdk_for_major(
+    candidates: &[ScoopJdkCandidate],
+    required_major: u32,
+) -> Option<&ScoopJdkCandidate> {
+    if let Some(exact) = candidates
+        .iter()
+        .find(|candidate| candidate.major == Some(required_major))
+    {
+        return Some(exact);
+    }
+    candidates
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .major
+                .is_some_and(|major| major >= required_major)
+        })
+        .min_by_key(|candidate| candidate.major.unwrap_or(u32::MAX))
+}
+
+fn find_scoop_maven() -> Option<String> {
+    find_scoop_maven_in(&scoop_apps_dirs())
+}
+
+fn find_scoop_maven_in(apps_dirs: &[PathBuf]) -> Option<String> {
+    for apps_dir in apps_dirs {
+        for app_dir in sorted_scoop_app_dirs(apps_dir, &["maven", "apache-maven"]) {
+            let bin_dir = app_dir.join("current").join("bin");
+            for name in ["mvn.cmd", "mvn.bat"] {
+                let candidate = bin_dir.join(name);
+                if candidate.is_file() {
+                    return Some(path_to_string(&candidate));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn registry_id_for_path(registry: &[JdkEntry], home: &str) -> Option<String> {
+    let target = normalized_path_string(home);
+    registry
+        .iter()
+        .find(|entry| normalized_path_string(&entry.path) == target)
+        .map(|entry| entry.id.clone())
+}
+
+fn normalized_path_string(path: &str) -> String {
+    let normalized = path.trim().replace('/', "\\");
+    normalized.trim_end_matches('\\').to_ascii_lowercase()
 }
 
 fn normalize_java_path(path: PathBuf) -> Option<(PathBuf, PathBuf)> {
@@ -326,6 +533,10 @@ fn resolve_maven_path(saved: Option<&str>) -> Option<String> {
 fn resolve_maven(saved: Option<&str>) -> (Option<String>, EnvironmentSource) {
     if let Some(path) = resolve_maven_path(saved) {
         return (Some(path), EnvironmentSource::Manual);
+    }
+    // 自动识别优先使用 Scoop 安装的 Maven
+    if let Some(path) = find_scoop_maven() {
+        return (Some(path), EnvironmentSource::Auto);
     }
     if let Some(path) = first_maven_on_path() {
         return (Some(path), EnvironmentSource::Auto);
@@ -715,7 +926,130 @@ fn path_to_string(path: impl Into<PathBuf>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_local_repository, run_command_capture};
+    use super::{
+        extract_local_repository, find_scoop_maven_in, resolve_active_profile,
+        run_command_capture, scoop_jdk_candidates_in, select_scoop_jdk_for_major,
+    };
+    use crate::models::environment::{EnvironmentProfile, EnvironmentSettings};
+    use std::collections::HashMap;
+    use std::env;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let dir = env::temp_dir().join(format!(
+                "packflow-env-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&dir).expect("创建测试临时目录");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_file(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("创建测试父目录");
+        }
+        fs::write(path, content).expect("写入测试文件");
+    }
+
+    fn create_scoop_jdk(apps_dir: &Path, app_name: &str, major: u32, with_javac: bool) {
+        let current = apps_dir.join(app_name).join("current");
+        write_file(&current.join("bin").join("java.exe"), "");
+        if with_javac {
+            write_file(&current.join("bin").join("javac.exe"), "");
+        }
+        write_file(
+            &current.join("release"),
+            &format!("JAVA_VERSION=\"{}.0.1\"\n", major),
+        );
+    }
+
+    fn create_scoop_maven(apps_dir: &Path, app_name: &str) {
+        write_file(
+            &apps_dir.join(app_name).join("current").join("bin").join("mvn.cmd"),
+            "@echo off\r\n",
+        );
+    }
+
+    #[test]
+    fn resolve_active_profile_only_uses_project_binding() {
+        let mut bindings = HashMap::new();
+        bindings.insert("D:\\repo\\a".to_string(), "p-a".to_string());
+        let settings = EnvironmentSettings {
+            profiles: vec![EnvironmentProfile {
+                id: "p-a".to_string(),
+                name: "A".to_string(),
+                java_home: Some("C:\\jdk\\17".to_string()),
+                ..Default::default()
+            }],
+            project_profile_bindings: bindings,
+            ..Default::default()
+        };
+
+        // 路径规范化后能命中已绑定项目
+        assert_eq!(
+            resolve_active_profile("D:/repo/a/", &settings).map(|profile| profile.id.as_str()),
+            Some("p-a")
+        );
+        // 未绑定的新项目不能继承其他项目的方案
+        assert!(resolve_active_profile("D:/repo/new", &settings).is_none());
+        assert!(resolve_active_profile("", &settings).is_none());
+    }
+
+    #[test]
+    fn scoop_jdk_candidates_prefer_openjdk_and_match_requirement() {
+        let temp = TempDir::new();
+        let apps_dir = temp.path().join("apps");
+        create_scoop_jdk(&apps_dir, "java", 21, true);
+        create_scoop_jdk(&apps_dir, "openjdk", 17, true);
+        create_scoop_jdk(&apps_dir, "temurin8", 8, true);
+        // 只有 java.exe 的 JRE 不算 JDK
+        create_scoop_jdk(&apps_dir, "jreonly", 21, false);
+
+        let candidates = scoop_jdk_candidates_in(&[apps_dir]);
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates[0].home.ends_with("\\openjdk\\current"));
+        assert_eq!(candidates[0].major, Some(17));
+
+        assert_eq!(
+            select_scoop_jdk_for_major(&candidates, 8).and_then(|item| item.major),
+            Some(8)
+        );
+        // 向上兼容：>= 11 中最小的
+        assert_eq!(
+            select_scoop_jdk_for_major(&candidates, 11).and_then(|item| item.major),
+            Some(17)
+        );
+        assert!(select_scoop_jdk_for_major(&candidates, 22).is_none());
+    }
+
+    #[test]
+    fn finds_scoop_maven_cmd() {
+        let temp = TempDir::new();
+        let apps_dir = temp.path().join("apps");
+        create_scoop_maven(&apps_dir, "apache-maven");
+        create_scoop_maven(&apps_dir, "maven");
+        // 没有 bin/mvn.cmd 的应用目录应被忽略
+        fs::create_dir_all(apps_dir.join("other").join("current").join("bin"))
+            .expect("创建无关应用目录");
+
+        let found = find_scoop_maven_in(&[apps_dir]).expect("应找到 Scoop Maven");
+        assert!(found.ends_with("\\maven\\current\\bin\\mvn.cmd"));
+    }
 
     #[test]
     fn run_command_capture_returns_output_for_quick_command() {

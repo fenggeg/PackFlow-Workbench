@@ -42,9 +42,9 @@ pub async fn detect_environment(
         &app,
         "environment.detect.result",
         format!(
-            "root_path={}, active_profile={}, profile_count={}, java_home={}, java_path={}, java_version={}, maven_home={}, maven_path={}, maven_version={}, settings_xml={}, local_repo={}, git_path={}, has_maven_wrapper={}, use_maven_wrapper={}, status={:?}, errors={}",
+            "root_path={}, profile_bindings={}, profile_count={}, java_home={}, java_path={}, java_version={}, maven_home={}, maven_path={}, maven_version={}, settings_xml={}, local_repo={}, git_path={}, has_maven_wrapper={}, use_maven_wrapper={}, status={:?}, errors={}",
             log_root_path,
-            settings.active_profile_id.as_deref().unwrap_or("<auto>"),
+            settings.project_profile_bindings.len(),
             settings.profiles.len(),
             environment.java_home.as_deref().unwrap_or("<empty>"),
             environment.java_path.as_deref().unwrap_or("<empty>"),
@@ -77,8 +77,8 @@ pub async fn load_environment_settings(app: AppHandle) -> AppResult<EnvironmentS
             &app,
             "settings.load.success",
             format!(
-                "active_profile={}, profile_count={}, last_project_path={}",
-                settings.active_profile_id.as_deref().unwrap_or("<auto>"),
+                "profile_bindings={}, profile_count={}, last_project_path={}",
+                settings.project_profile_bindings.len(),
                 settings.profiles.len(),
                 settings.last_project_path.as_deref().unwrap_or("<empty>")
             ),
@@ -99,8 +99,8 @@ pub async fn save_environment_settings(
         &app,
         "settings.save.start",
         format!(
-            "active_profile={}, profile_count={}, last_project_path={}",
-            settings.active_profile_id.as_deref().unwrap_or("<auto>"),
+            "profile_bindings={}, profile_count={}, last_project_path={}",
+            settings.project_profile_bindings.len(),
             settings.profiles.len(),
             settings.last_project_path.as_deref().unwrap_or("<empty>")
         ),
@@ -109,7 +109,6 @@ pub async fn save_environment_settings(
     let result = blocking::run(move || {
         // 读改写在锁内完成，避免并发保存互相覆盖（丢更新）
         let max_concurrent = settings_repo::update(&task_app, |current| {
-            current.active_profile_id = settings.active_profile_id;
             current.profiles = settings.profiles;
             if settings.last_project_path.is_some() {
                 current.last_project_path = settings.last_project_path.clone();

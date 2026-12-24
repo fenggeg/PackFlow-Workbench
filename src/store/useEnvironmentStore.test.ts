@@ -69,11 +69,25 @@ describe('useEnvironmentStore 项目上下文', () => {
     await useEnvironmentStore.getState().detectForProject('D:/repo/scs')
     detectMock.mockClear()
 
-    await useEnvironmentStore
-      .getState()
-      .updateEnvironment({profiles: [], activeProfileId: 'p1'})
+    await useEnvironmentStore.getState().updateEnvironment({profiles: []})
 
     expect(detectMock).toHaveBeenCalledWith('D:/repo/scs')
+  })
+
+  it('切换项目时先丢弃上一个项目的环境，避免新项目短暂显示旧手动配置', async () => {
+    await useEnvironmentStore.getState().detectForProject('D:/repo/scs')
+    expect(useEnvironmentStore.getState().environment).toBeDefined()
+
+    let resolveNew!: (value: BuildEnvironment) => void
+    detectMock.mockImplementationOnce(
+      () => new Promise<BuildEnvironment>((resolve) => (resolveNew = resolve)),
+    )
+    const switching = useEnvironmentStore.getState().detectForProject('D:/repo/new')
+
+    expect(useEnvironmentStore.getState().environment).toBeUndefined()
+    resolveNew(environmentOf('C:/jdk/21'))
+    await switching
+    expect(useEnvironmentStore.getState().environment?.javaHome).toBe('C:/jdk/21')
   })
 
   it('保存期间切换项目后，旧项目的检测结果不会覆盖新项目环境', async () => {
@@ -89,9 +103,7 @@ describe('useEnvironmentStore 项目上下文', () => {
     })
     saveSettingsMock.mockImplementationOnce(() => saveDone)
 
-    const update = useEnvironmentStore
-      .getState()
-      .updateEnvironment({profiles: [], activeProfileId: 'p1'}, 'D:/repo/scs')
+    const update = useEnvironmentStore.getState().updateEnvironment({profiles: []}, 'D:/repo/scs')
     // 保存尚未完成时切换到新项目（parseProjectPath 会调用 detectForProject）
     await useEnvironmentStore.getState().detectForProject('D:/repo/new')
     releaseSave()

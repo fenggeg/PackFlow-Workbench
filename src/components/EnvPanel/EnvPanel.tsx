@@ -20,7 +20,7 @@ import {
 } from '@/services/environmentHealthService'
 import {api, selectLocalDirectory, selectLocalFile} from '@/services/tauri-api'
 import {useAppStore} from '@/store/useAppStore'
-import {useEnvironmentStore} from '@/store/useEnvironmentStore'
+import {useEnvironmentStore, normalizeProjectKey} from '@/store/useEnvironmentStore'
 import {describeError, notifyError, notifySuccess} from '@/store/useFeedbackStore'
 import type {EnvironmentProfile} from '@/types/domain'
 import {copyText} from '@/utils/clipboard'
@@ -86,11 +86,18 @@ export function EnvPanel() {
     const baseSettings = environmentSettings ?? {profiles: []}
     const nextBindings = {...(baseSettings.projectProfileBindings ?? {})}
     if (currentProjectPath) {
-      nextBindings[currentProjectPath] = profile.id
+      const bindingKey = normalizeProjectKey(currentProjectPath)
+      const normalizedKey = bindingKey.toLowerCase()
+      // 清理同一项目因大小写/斜杠差异遗留的重复绑定，避免绑定到旧方案
+      for (const key of Object.keys(nextBindings)) {
+        if (normalizeProjectKey(key).toLowerCase() === normalizedKey) {
+          delete nextBindings[key]
+        }
+      }
+      nextBindings[bindingKey] = profile.id
     }
     return updateEnvironment({
       ...baseSettings,
-      activeProfileId: profile.id,
       projectProfileBindings: nextBindings,
       profiles: [profile, ...profiles.filter((p) => p.id !== profile.id)],
     }, currentProjectPath || undefined)

@@ -421,7 +421,6 @@ export interface BuildTemplate {
 }
 
 export interface EnvironmentSettings {
-  activeProfileId?: string
   profiles: EnvironmentProfile[]
   lastProjectPath?: string
   projectPaths?: string[]

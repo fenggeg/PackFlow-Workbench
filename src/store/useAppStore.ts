@@ -371,9 +371,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ])
       // 过期请求：已有更新的项目切换发起，丢弃本次结果
       if (requestId !== projectRequestSeq) return
-      // 注意：不要把「项目绑定的方案」回写为全局 activeProfileId。
-      // 后端 detect_environment 已经按「项目绑定优先、其次全局」解析，
-      // 若在这里把绑定结果提升为全局值，下一个未绑定的项目会错误地继承上一个项目的方案。
+      // 环境方案按 projectProfileBindings 绑定到项目；检测只作用于当前项目，不写回任何全局字段。
       const buildOptions = normalizeBuildOptions(createDefaultBuildOptions(project.rootPath, ''))
       set({
         project,

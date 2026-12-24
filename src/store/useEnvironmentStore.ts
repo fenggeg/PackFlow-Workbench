@@ -22,7 +22,7 @@ interface EnvironmentState {
 }
 
 /** 与后端 normalize_project_key 保持一致：统一分隔符方向、去掉结尾分隔符 */
-const normalizeProjectKey = (path: string) =>
+export const normalizeProjectKey = (path: string) =>
   path.trim().replace(/\//g, '\\').replace(/\\+$/, '')
 
 const normalizeProjectPaths = (paths: string[]) =>
@@ -74,7 +74,11 @@ export const useEnvironmentStore = create<EnvironmentState>((set, get) => ({
   detectForProject: async (rootPath: string) => {
     const requestId = ++environmentRequestSeq
     // 同步记录项目根目录：后续 refreshEnvironment/updateEnvironment 未显式传参时沿用
-    set({activeProjectRoot: rootPath})
+    set((state) => ({
+      activeProjectRoot: rootPath,
+      // 切换项目时先丢弃旧项目环境，避免检测完成前残留上一个项目的手动配置
+      environment: state.activeProjectRoot === rootPath ? state.environment : undefined,
+    }))
     try {
       const environment = await api.detectEnvironment(rootPath)
       if (requestId !== environmentRequestSeq) return
